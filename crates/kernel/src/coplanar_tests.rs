@@ -265,3 +265,19 @@ fn walls_over_the_tools_face_are_not_clear() {
         assert!((removed - want).abs() < 1e-3 * want, "removed {removed}, want {want}, {how:?}");
     }
 }
+
+/// A block with a pocket from below that stops 0.4 µm under its top: the film a nudged cut
+/// leaves where its tool ended on a face. Not two faces in one plane, but a skin for a tool
+/// that was moved that far; a roof a millimetre thick is none either way.
+#[test]
+fn a_film_over_a_pocket_is_a_skin_after_a_nudge() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 5.0)).unwrap();
+    for (roof, skin) in [(4e-4, true), (1.0, false)] {
+        let pocket = box_solid(Vec3::new(3.0, 3.0, -1.0), Vec3::new(7.0, 7.0, 5.0 - roof)).unwrap();
+        let r = boolean(&block, &pocket, BoolOp::Cut).unwrap().unwrap();
+        let mesh = r.tessellate_with(r.size() * 5e-4, true).unwrap();
+        // Moved 0.5 µm: a little more than the film is thick.
+        let moved = 5e-4;
+        assert_eq!(crate::coplanar::has_skin(&r, &mesh, moved), skin, "roof {roof}");
+    }
+}

@@ -798,6 +798,28 @@ fn drain_pads_flush_under_a_floor_with_a_hole() {
         let v = measure(&u).unwrap().volume;
         assert!(rel(v, v_floor + v_ring) < 2e-5, "ring {z0}..{z1}: {v} vs {}", v_floor + v_ring);
         assert!(u.validity().is_empty(), "{:?}", u.validity());
+        // Nothing across the hole: the ring's end used to stay there as a film a fifth of a
+        // micron thick, an annulus 1.3 mm wide inside the hole's wall, which volumes don't see.
+        let mesh = u.tessellate_with(u.size() * 1e-5, true).unwrap();
+        let axis = |p: Vec3| ((p.x - 50.0).powi(2) + (p.y - 40.0).powi(2)).sqrt();
+        for (tri, face) in mesh.triangles.iter().zip(&mesh.tri_face) {
+            let ps = mesh.tri(tri).unwrap();
+            let c = (ps[0] + ps[1] + ps[2]) / 3.0;
+            let flat = matches!(face_surface(&u, *face as usize), Some(FaceSurface::Plane { normal, .. }) if normal.z.abs() > 0.99);
+            assert!(!flat || axis(c) > 9.99, "ring {z0}..{z1}: a face across the hole at {c:?}");
+        }
+        let inside = mesh.inside_index();
+        for z in [0.0, z1] {
+            for dz in [-3e-4, -1e-4, 0.0, 1e-4, 2e-4, 3e-4] {
+                for r in [9.0, 9.5, 9.9] {
+                    for k in 0..12 {
+                        let a = f64::from(k) * PI / 6.0 + 0.01;
+                        let p = Vec3::new(50.0 + r * a.cos(), 40.0 + r * a.sin(), z + dz);
+                        assert!(!inside.contains(p), "ring {z0}..{z1}: material in the hole at {p:?}");
+                    }
+                }
+            }
+        }
     }
     let disc = cylinder(Vec3::new(50.0, 40.0, -5.0), Vec3::Z, 20.0, 5.0).unwrap();
     let u = boolean(&floor, &disc, BoolOp::Union).unwrap().unwrap();
