@@ -1007,7 +1007,12 @@ pub(crate) fn faces_touch(a: &Body, b: &Body) -> bool {
 /// step beside the underside of an overhang) are not this. `mesh` is `r`'s mesh; what counts is
 /// an area of the faces with nothing behind it, so that the few triangles along an edge where the
 /// mesh of a curved neighbour cuts the corner don't.
-pub(crate) fn has_skin_within(r: &Body, mesh: &solidcraft_geom::Mesh, moved: f64) -> bool {
+///
+/// `moved`: how far the tool was moved before the boolean that made `r` (the last-resort nudge;
+/// 0 otherwise). Its end face then lies that far off the face it ended on, and the skin left over
+/// the hole is a film that thick instead of none: the two faces are still back to back with
+/// nothing behind them, only their planes may be that much further apart.
+pub(crate) fn has_skin(r: &Body, mesh: &solidcraft_geom::Mesh, moved: f64) -> bool {
     let size = r.size();
     let moved = if moved.is_finite() { moved.max(0.0) } else { 0.0 };
     let tol = (size * 1e-7).max(1e-9) * 10.0 + moved;
