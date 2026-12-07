@@ -549,3 +549,84 @@ fn copies_of_a_primitive_cut_only_its_targets() {
         assert!(rel(removed, holes * PI * 9.0 * 10.0) < 1e-3, "{id}: {removed} mm³ cut from Plaque");
     }
 }
+
+/// Removed by a rounded `side` x `side` square pocket of corner radius `r`, cut `depth` deep with
+/// its walls leaning in at 45 degrees (`taper`) or straight down.
+fn rounded_pocket(side: f64, r: f64, depth: f64, taper: bool) -> f64 {
+    let area = |d: f64| (side - 2.0 * d).powi(2) - (4.0 - PI) * (r - d).powi(2);
+    if !taper {
+        return area(0.0) * depth;
+    }
+    // The inset d grows with the depth: the area is quadratic in d, so Simpson's rule is exact.
+    depth / 6.0 * (area(0.0) + 4.0 * area(depth / 2.0) + area(depth))
+}
+
+/// A 60 x 40 x 5 plate with a rounded 20 x 20 pocket in its top corner, patterned 3 x 2 at 20
+/// mm: the copies' outlines touch their neighbours' (a Gridfinity baseplate's cells). Cut a group
+/// of copies clear of each other at a time, the plate is what cutting each copy in turn made:
+/// the same volume, and every face named from exact history, as each copy's faces were.
+#[test]
+fn touching_pocket_copies_cut_in_groups_keep_volume_and_names() {
+    for taper in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 5, "corner": [0, 0, 0], "name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "5 mm", "name": "Cell"}));
+        run(&mut s, "sketch.rectangle.rounded", json!({"p0": [0, 0], "p1": [20, 20], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut cut = json!({"sketch": "Cell", "distance": 2, "direction": "negative", "operation": "cut", "name": "Pocket"});
+        if taper {
+            cut["taper"] = json!("-45 deg");
+        }
+        run(&mut s, "solid.extrude", cut);
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "dir2": [0, 1, 0], "count2": 2, "spacing2": 20, "name": "Grid"}),
+        );
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let expected = 60.0 * 40.0 * 5.0 - 6.0 * rounded_pocket(20.0, 3.0, 2.0, taper);
+        let v = volume(&mut s);
+        assert!(rel(v, expected) < 1e-4, "taper {taper}: {v} vs {expected}");
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let body = &state.bodies[0];
+        let names = solidcraft_doc::naming::face_names(body);
+        assert!((0..names.len()).all(|i| solidcraft_doc::naming::face_name_exact(body, i)), "taper {taper}: {names:?}");
+        let mut names: Vec<String> = names.to_vec();
+        names.sort();
+        // The names cutting each copy in turn gave (captured before copies were cut in groups):
+        // each copy's walls (and, tapered, floor) named as the seed's, with the instance.
+        let copied = |roles: &[&str]| -> Vec<String> {
+            roles.iter().flat_map(|role| (0..6).map(move |k| if k == 0 { format!("F3:{role}") } else { format!("F3:{role}@F4.{k}") })).collect()
+        };
+        let mut expected: Vec<String> = ["F1:+x", "F1:+y", "F1:-x", "F1:-y", "F1:-z"].into_iter().map(String::from).collect();
+        if taper {
+            expected.push("F1:+z#[F1:+x,F1:+y,F3:side:a2,F3:side:a3,F3:side:a4,F3:side:l2,F3:side:l3]".into());
+            expected.push("F1:+z#[F3:side:a1]".into());
+            expected.extend(copied(&["bottom", "side:a1", "side:a2", "side:a3", "side:a4", "side:l1", "side:l2", "side:l3", "side:l4"]));
+        } else {
+            // The floors lie in one plane, one face; between the copies' corners the top is left
+            // in pieces, each named after the faces around it.
+            expected.push("F3:bottom".into());
+            for piece in [
+                "F1:+x,F1:+y,F3:side:a3@F4.5",
+                "F1:+x,F1:-y,F3:side:a2@F4.4",
+                "F1:+x,F3:side:a2@F4.5,F3:side:a3@F4.4",
+                "F1:+y,F1:-x,F3:side:a4@F4.1",
+                "F1:+y,F3:side:a3@F4.1,F3:side:a4@F4.3",
+                "F1:+y,F3:side:a3@F4.3,F3:side:a4@F4.5",
+                "F1:-x,F1:-y,F3:side:a1",
+                "F1:-x,F3:side:a1@F4.1,F3:side:a4",
+                "F1:-y,F3:side:a1@F4.2,F3:side:a2",
+                "F1:-y,F3:side:a1@F4.4,F3:side:a2@F4.2",
+                "F3:side:a1@F4.3,F3:side:a2@F4.1,F3:side:a3,F3:side:a4@F4.2",
+                "F3:side:a1@F4.5,F3:side:a2@F4.3,F3:side:a3@F4.2,F3:side:a4@F4.4",
+            ] {
+                expected.push(format!("F1:+z#[{piece}]"));
+            }
+            expected.extend(copied(&["side:a1", "side:a2", "side:a3", "side:a4"]));
+        }
+        expected.sort();
+        assert_eq!(names, expected, "taper {taper}");
+    }
+}
