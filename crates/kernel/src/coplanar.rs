@@ -849,8 +849,15 @@ fn apart_with(a: &Body, b: &Body, op: BoolOp, grow: bool) -> Option<Result<Optio
                 target()?.clear_of_slab(*n, *d, skin, depth) && tool.clear_of_slab(*n, *d, skin, depth)
             } else {
                 // The tool takes whatever of `a` its face moves through (a rib standing on the
-                // face a cut ends in).
-                target()?.swept(&in_plane(&b2, *n, *d, skin), *n, skin, d2 * 1.25) == Occupancy::Empty
+                // face a cut ends in). Walls standing on the outline of the face the tool ends
+                // in, and rising away from the tool's face, are shown clear exactly: their
+                // triangles and the face's overlap by the chord error where they meet (a tool
+                // with the outline of a tapered pocket's floor, cut from that floor).
+                let faces = in_plane(&b2, *n, *d, skin);
+                target()?.swept(&faces, *n, skin, d2 * 1.25) == Occupancy::Empty || {
+                    let clear = crate::clearance::leaning_away(a, &b2, *n, *d);
+                    !clear.is_empty() && target()?.swept_except(&faces, *n, skin, d2 * 1.25, &clear) == Occupancy::Empty
+                }
             };
             if !free {
                 return Err(no_room());

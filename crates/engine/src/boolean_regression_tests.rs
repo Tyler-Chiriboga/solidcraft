@@ -1056,42 +1056,99 @@ fn cut_up_to_the_plate_top_face_opens_the_hole() {
 }
 
 /// A pocket cut with a 45° taper (rounded corners, so its sides are cones), then a straight cut
-/// that starts on its floor with the floor's own outline. The faces can't be pushed apart (the
-/// cones begin at the outline), and the nudged tool left the floor whole over the second pocket,
-/// a film a ten-thousandth of a millimetre thick that no volume shows: the pocket read as cut
-/// and was closed. The cut either opens the pocket or is refused; it never keeps the floor.
+/// that starts on its floor with the floor's own outline. The cones begin at the outline, where
+/// their triangles and the tool face's overlap, so no mesh shows that the tool's end face has
+/// room to move up through the pocket; the nudged tool then left the floor whole over the second
+/// pocket, a film a ten-thousandth of a millimetre thick that no volume shows. The walls are
+/// shown to lean away from the face exactly, the face is pushed up, and the pocket opens: the
+/// floor at z 8 is gone and the cut takes the 20 x 20 (r 2) outline 3 deep. Tolerances scale
+/// with the body's size, so a 240 mm block is cut too; and a tool inset 0.01 mm from the floor's
+/// outline leaves that rim of the floor and takes its own outline.
 #[test]
-fn cut_from_a_tapered_pockets_floor_never_keeps_the_floor() {
-    for size in [40.0, 240.0] {
+fn cut_from_a_tapered_pockets_floor_opens_the_pocket() {
+    // The area of an s x s square with corners rounded by r.
+    let area = |s: f64, r: f64| s * s - (4.0 - std::f64::consts::PI) * r * r;
+    for (size, inset) in [(40.0, 0.0), (240.0, 0.0), (240.0, 0.01)] {
         let rounded = |s: f64, r: f64| json!({"command": "sketch.rectangle.rounded", "params": {"p0": [-s / 2.0, -s / 2.0], "p1": [s / 2.0, s / 2.0], "radius": r}});
-        let script = json!({"commands": [
+        let mut script = json!({"commands": [
             {"command": "solid.box", "params": {"length": size, "width": size, "height": 10, "center": [0, 0, 5], "body_name": "B"}},
             {"command": "sketch.create", "params": {"plane": "XY", "offset": 10}},
             rounded(24.0, 4.0),
             {"command": "sketch.finish", "params": {}},
             {"command": "solid.extrude", "params": {"distance": 2, "direction": "negative", "operation": "cut", "taper": "-45 deg"}},
             {"command": "sketch.create", "params": {"plane": "XY", "offset": 8}},
+            rounded(20.0 - 2.0 * inset, 2.0),
+            {"command": "sketch.finish", "params": {}},
+            {"command": "solid.extrude", "params": {"distance": 3, "direction": "negative", "operation": "cut"}},
+        ]});
+        let s = replay_value(&script);
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "size {size}, inset {inset}: {errors:?}");
+        let state = s.model.state();
+        let body = &state.body("B").unwrap().body;
+        assert!(body.validity().is_empty(), "size {size}: {:?}", body.validity());
+        // The first pocket's floor (z 8) is gone, but for the rim an inset tool leaves; the
+        // second pocket's is at z 5.
+        let at = |z: f64| -> f64 {
+            body.faces(1e-4).unwrap().into_iter().filter(|f| f.plane_normal.is_some_and(|n| n.z > 0.999) && (f.centroid.z - z).abs() < 1e-3).map(|f| f.area).sum()
+        };
+        let rim = area(20.0, 2.0) - area(20.0 - 2.0 * inset, 2.0);
+        assert!((at(8.0) - rim).abs() < 1e-3, "size {size}, inset {inset}: {} mm² left at z 8, want {rim}", at(8.0));
+        let floor = area(20.0 - 2.0 * inset, 2.0);
+        assert!((at(5.0) - floor).abs() < 1e-3, "size {size}, inset {inset}: floor at z 5 {} mm², want {floor}", at(5.0));
+        // The same design without the second cut.
+        script["commands"].as_array_mut().unwrap().pop();
+        let before = replay_value(&script);
+        let fine = |s: &Session| s.model.state().body("B").unwrap().body.tessellate(1e-5).unwrap().measure().volume;
+        let (removed, want) = (fine(&before) - fine(&s), floor * 3.0);
+        assert!((removed - want).abs() < 0.01, "size {size}, inset {inset}: removed {removed} mm³, want {want}");
+    }
+}
+
+/// The same cut from the tapered pocket's floor with a rib standing on the floor first, across
+/// the pocket (4 wide, 1 high, along y). The rib stands over the tool's face, so pushing that face
+/// up would take a 20 long piece of it: the cut must take the rib only as deep as it goes down
+/// into the floor (not at all), and leave the rib whole, bridging the new pocket.
+#[test]
+fn cut_from_a_tapered_pockets_floor_leaves_a_rib_standing_on_it() {
+    let rounded = |s: f64, r: f64| json!({"command": "sketch.rectangle.rounded", "params": {"p0": [-s / 2.0, -s / 2.0], "p1": [s / 2.0, s / 2.0], "radius": r}});
+    for size in [40.0, 240.0] {
+        let mut script = json!({"commands": [
+            {"command": "solid.box", "params": {"length": size, "width": size, "height": 10, "center": [0, 0, 5], "body_name": "B"}},
+            {"command": "sketch.create", "params": {"plane": "XY", "offset": 10}},
+            rounded(24.0, 4.0),
+            {"command": "sketch.finish", "params": {}},
+            {"command": "solid.extrude", "params": {"distance": 2, "direction": "negative", "operation": "cut", "taper": "-45 deg"}},
+            {"command": "sketch.create", "params": {"plane": "XY", "offset": 8}},
+            {"command": "sketch.rectangle.two_point", "params": {"p0": [-2, -10.5], "p1": [2, 10.5]}},
+            {"command": "sketch.finish", "params": {}},
+            {"command": "solid.extrude", "params": {"distance": 1, "operation": "join"}},
+            {"command": "sketch.create", "params": {"plane": "XY", "offset": 8}},
             rounded(20.0, 2.0),
             {"command": "sketch.finish", "params": {}},
             {"command": "solid.extrude", "params": {"distance": 3, "direction": "negative", "operation": "cut"}},
         ]});
         let mut s = Session::default();
-        if s.run_script(&script).is_err() || s.model.results.iter().any(|r| r.error.is_some()) {
+        let ran = s.run_script(&script);
+        let failed = ran.is_err() || s.model.results.iter().any(|r| r.error.is_some());
+        script["commands"].as_array_mut().unwrap().pop();
+        let before = replay_value(&script);
+        let fine = |s: &Session| s.model.state().body("B").unwrap().body.tessellate(1e-5).unwrap().measure().volume;
+        if failed {
+            // Refused: the body stays as it was.
+            assert!((fine(&s) - fine(&before)).abs() < 1e-6, "size {size}: a refused cut changed the body");
             continue;
         }
         let state = s.model.state();
         let body = &state.body("B").unwrap().body;
         assert!(body.validity().is_empty(), "size {size}: {:?}", body.validity());
-        // The first pocket's floor (z 8) is gone but for nothing; the second pocket's is at z 5.
-        let floor: Vec<f64> = body
-            .faces(1e-4)
-            .unwrap()
-            .into_iter()
-            .filter(|f| f.plane_normal.is_some() && (f.centroid.z - 8.0).abs() < 1e-2)
-            .map(|f| f.area)
-            .filter(|a| *a > 1.0)
-            .collect();
-        assert!(floor.is_empty(), "size {size}: faces left at z 8, areas {floor:?} mm²");
+        let area = 400.0 - (4.0 - std::f64::consts::PI) * 4.0;
+        // The cut takes the floor's outline 3 deep and nothing of the rib above z 8.
+        let (removed, want) = (fine(&before) - fine(&s), area * 3.0);
+        assert!((removed - want).abs() < 0.01, "size {size}: removed {removed} mm³, want {want}");
+        // The rib's top (4 x 21 at z 9) is whole.
+        let top: f64 = body.faces(1e-4).unwrap().into_iter().filter(|f| f.plane_normal.is_some_and(|n| n.z > 0.999) && (f.centroid.z - 9.0).abs() < 1e-3).map(|f| f.area).sum();
+        assert!((top - 84.0).abs() < 1e-3, "size {size}: rib top {top} mm², want 84");
     }
 }
 

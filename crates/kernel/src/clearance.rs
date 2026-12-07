@@ -145,6 +145,13 @@ impl<'a> Clearance<'a> {
     /// (negative: the triangle's sides are drawn in, so that faces lying against them don't
     /// count). `Mixed` as soon as a face of the body reaches into that space.
     pub fn swept(&self, faces: &[([Vec3; 3], f64)], along: Vec3, lo: f64, hi: f64) -> Occupancy {
+        self.swept_except(faces, along, lo, hi, &[])
+    }
+
+    /// [`Clearance::swept`] with the body's faces `clear` left out: faces shown by other means
+    /// not to reach into that space (see [`leaning_away`]). Only what they bound is still asked
+    /// about, at points inside the space.
+    pub(crate) fn swept_except(&self, faces: &[([Vec3; 3], f64)], along: Vec3, lo: f64, hi: f64, clear: &[u32]) -> Occupancy {
         let Some((first, _)) = faces.first() else { return Occupancy::Mixed };
         let base = along.dot(first[0]);
         // The body's triangles near that space.
@@ -167,7 +174,7 @@ impl<'a> Clearance<'a> {
         let mut near: Vec<(u32, [Vec3; 3])> = Vec::new();
         for (t, face) in self.mesh.triangles.iter().zip(&self.mesh.tri_face) {
             let Some(tri) = self.mesh.tri(t) else { return Occupancy::Mixed };
-            if !outside(&tri) {
+            if !outside(&tri) && !clear.contains(face) {
                 near.push((*face, tri));
             }
         }
@@ -297,6 +304,278 @@ fn span(s: &Surf, along: Vec3) -> Option<(f64, f64)> {
         Surf::Sphere { c, r, .. } => about(c, r),
         Surf::Torus { o, a, h, r, .. } if a.dot(along).abs() > 1.0 - 1e-12 => about(o + a * h, r),
         _ => None,
+    }
+}
+
+/// The faces of `body` that stand on an edge lying in the plane `n · p = d` (`n` a unit vector)
+/// and rise from it away from every face of `tool` lying in that plane: none of them reaches
+/// into the prism those faces sweep along `n`, however far they go. A pocket's walls standing
+/// on its floor's outline, upright or leaning out (the cones of a tapered cut's rounded
+/// corners), when a tool ends in that floor with the floor's own outline or inside it.
+///
+/// A mesh can't tell that: such a wall starts on the face's very edge, and its triangles, like
+/// the face's, cut the corners of every curve, so that the two overlap by the chord error. It
+/// is shown here on the exact curves and surfaces instead. For an edge (a line or an arc) of
+/// the face standing on it, and each point `x` of the edge, the line through `x` along the
+/// edge (its tangent) has every tool face in the plane on one side, and the face rises from
+/// `x` on the other side or on the line itself:
+/// - a plane through a line edge leans that way or stands upright;
+/// - a cone or a cylinder about an axis along `n` through an arc edge's centre widens upward
+///   (narrows, for an arc that curves the other way) or stands upright, and spans no more of
+///   the turn about its axis than the arc.
+///
+/// Every other face counts as reaching in. Its tool faces are bounded by lines and arcs: the
+/// side each lies on is found from their end points and whole circles, which reach at least
+/// as far as the arcs.
+pub(crate) fn leaning_away(body: &Body, tool: &Body, n: Vec3, d: f64) -> Vec<u32> {
+    let size = body.size().max(tool.size());
+    let tol = (size * 1e-7).max(1e-9) * 100.0;
+    crate::guard("faces leaning away from a plane", || Ok(leaning(body, tool, n, d, tol))).unwrap_or_default()
+}
+
+/// The most faces [`leaning_away`] looks at.
+const MAX_LEANING_FACES: usize = 20_000;
+
+fn leaning(body: &Body, tool: &Body, n: Vec3, d: f64, tol: f64) -> Vec<u32> {
+    let Some(frame) = Frame::new(n, d) else { return Vec::new() };
+    let Some(support) = Support::of(tool, &frame, tol) else { return Vec::new() };
+    let faces: Vec<&mt::Face> = body.solid.face_iter().take(MAX_LEANING_FACES + 1).collect();
+    if faces.len() > MAX_LEANING_FACES {
+        return Vec::new();
+    }
+    faces.iter().enumerate().filter(|(_, f)| leans_away(f, &frame, &support, tol)).filter_map(|(i, _)| u32::try_from(i).ok()).collect()
+}
+
+/// A plane `n · p = d`, with two unit vectors along it for angles about `n`.
+struct Frame {
+    n: Vec3,
+    d: f64,
+    e1: Vec3,
+    e2: Vec3,
+}
+
+impl Frame {
+    fn new(n: Vec3, d: f64) -> Option<Frame> {
+        let n = n.normalized()?;
+        let x = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        let e1 = (x - n * n.dot(x)).normalized()?;
+        Some(Frame { n, d, e1, e2: n.cross(e1) })
+    }
+
+    fn height(&self, p: Vec3) -> f64 {
+        self.n.dot(p) - self.d
+    }
+
+    /// `v` without its part along `n`.
+    fn flat(&self, v: Vec3) -> Vec3 {
+        v - self.n * self.n.dot(v)
+    }
+
+    fn angle(&self, v: Vec3) -> f64 {
+        v.dot(self.e2).atan2(v.dot(self.e1))
+    }
+
+    fn dir(&self, angle: f64) -> Vec3 {
+        self.e1 * angle.cos() + self.e2 * angle.sin()
+    }
+}
+
+/// Angles about a frame's normal, counter-clockwise from `start` by `sweep` (2π: all round).
+#[derive(Clone, Copy, Debug)]
+struct Span {
+    start: f64,
+    sweep: f64,
+}
+
+impl Span {
+    fn whole(&self, slack: f64) -> bool {
+        self.sweep >= TAU - slack
+    }
+
+    fn holds(&self, angle: f64, slack: f64) -> bool {
+        let x = (angle - self.start).rem_euclid(TAU);
+        self.whole(slack) || x <= self.sweep + slack || x >= TAU - slack
+    }
+
+    /// Does `other` hold all of this span?
+    fn within(&self, other: &Span, slack: f64) -> bool {
+        if other.whole(slack) {
+            return true;
+        }
+        let mut from = (self.start - other.start).rem_euclid(TAU);
+        if from > TAU - slack {
+            from -= TAU;
+        }
+        from >= -slack && from + self.sweep <= other.sweep + slack
+    }
+}
+
+const TAU: f64 = std::f64::consts::TAU;
+
+/// An edge as a segment, or an arc of a circle in a plane square to a frame's normal.
+enum Shape {
+    Line(Vec3, Vec3),
+    Arc { c: Vec3, r: f64, span: Span },
+}
+
+fn samples(e: &mt::Edge, k: u32) -> Vec<Vec3> {
+    use mt::{BoundedCurve, ParametricCurve};
+    let c = e.curve();
+    let (t0, t1) = c.range_tuple();
+    (0..=k).map(|i| crate::body::from_p3(c.subs(t0 + (t1 - t0) * f64::from(i) / f64::from(k)))).collect()
+}
+
+/// What an edge is, to within `tol`, if it is a segment or such an arc. Its points are sampled:
+/// an arc is told by points that all lie on one circle, at angles that turn one way.
+fn shape(e: &mt::Edge, frame: &Frame, tol: f64) -> Option<Shape> {
+    let pts = samples(e, 16);
+    let (a, b) = (*pts.first()?, *pts.last()?);
+    if a.dist(b) > tol && pts.iter().all(|p| p.dist_to_segment(a, b) <= tol) {
+        return Some(Shape::Line(a, b));
+    }
+    let h = frame.height(a);
+    if pts.iter().any(|p| (frame.height(*p) - h).abs() > tol) {
+        return None;
+    }
+    let (p, q) = (*pts.get(5)?, *pts.get(10)?);
+    let (u, v) = (p - a, q - a);
+    let w = u.cross(v);
+    let den = 2.0 * w.len2();
+    if !(den > 1e-300) {
+        return None;
+    }
+    let c = a + (v.cross(w) * u.len2() + w.cross(u) * v.len2()) * (1.0 / den);
+    let r = c.dist(a);
+    if !(r > tol) || pts.iter().any(|p| (p.dist(c) - r).abs() > tol) {
+        return None;
+    }
+    let angles: Vec<f64> = pts.iter().map(|p| frame.angle(*p - c)).collect();
+    let steps: Vec<f64> = angles.windows(2).filter_map(|w| Some((w.get(1)? - w.first()? + PI).rem_euclid(TAU) - PI)).collect();
+    let total: f64 = steps.iter().sum();
+    let one_way = steps.iter().all(|s| *s >= 0.0) || steps.iter().all(|s| *s <= 0.0);
+    if !one_way || !(total.abs() <= TAU + 1e-6) || total.abs() < 1e-9 {
+        return None;
+    }
+    let span = if total > 0.0 { Span { start: *angles.first()?, sweep: total } } else { Span { start: *angles.last()?, sweep: -total } };
+    Some(Shape::Arc { c, r, span: Span { start: span.start, sweep: span.sweep.min(TAU) } })
+}
+
+const PI: f64 = std::f64::consts::PI;
+
+/// How far a tool's faces in a plane reach in a direction along it: the end points of their
+/// edges and the whole circles of their arcs.
+struct Support {
+    points: Vec<Vec3>,
+    circles: Vec<(Vec3, f64)>,
+}
+
+impl Support {
+    /// `None` without such faces or with an edge that is not a segment or an arc in the plane.
+    fn of(tool: &Body, frame: &Frame, tol: f64) -> Option<Support> {
+        let mut s = Support { points: Vec::new(), circles: Vec::new() };
+        for f in tool.solid.face_iter() {
+            let mt::Surface::Plane(pl) = f.oriented_surface() else { continue };
+            let m = pl.normal();
+            let m = Vec3::new(m.x, m.y, m.z).normalized()?;
+            if m.dot(frame.n) < 1.0 - 1e-9 || frame.height(crate::body::from_p3(pl.origin())).abs() > tol {
+                continue;
+            }
+            for e in f.edge_iter() {
+                match shape(&e, frame, tol)? {
+                    Shape::Line(a, b) if frame.height(a).abs() <= tol && frame.height(b).abs() <= tol => s.points.extend([a, b]),
+                    Shape::Arc { c, r, .. } if frame.height(c).abs() <= tol => s.circles.push((c, r)),
+                    _ => return None,
+                }
+            }
+        }
+        (!s.points.is_empty() || !s.circles.is_empty()).then_some(s)
+    }
+
+    /// The farthest the faces reach along `w` (in the plane), measured from `from`.
+    fn reach(&self, w: Vec3, from: Vec3) -> f64 {
+        let points = self.points.iter().map(|p| w.dot(*p - from));
+        let circles = self.circles.iter().map(|(c, r)| w.dot(*c - from) + r * w.len());
+        points.chain(circles).fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// The farthest the faces reach along `s` × the directions from `c` at the angles of
+    /// `span`, measured from `c`, the most over the span.
+    fn reach_round(&self, frame: &Frame, c: Vec3, span: &Span, s: f64) -> f64 {
+        // The most of u(θ) · w over the span, u(θ) the direction at θ.
+        let peak = |w: Vec3| {
+            let w = frame.flat(w) * s;
+            let len = w.len();
+            if len < 1e-300 {
+                0.0
+            } else if span.holds(frame.angle(w), 0.0) {
+                len
+            } else {
+                frame.dir(span.start).dot(w).max(frame.dir(span.start + span.sweep).dot(w))
+            }
+        };
+        let points = self.points.iter().map(|p| peak(*p - c));
+        let circles = self.circles.iter().map(|(o, r)| peak(*o - c) + r);
+        points.chain(circles).fold(f64::NEG_INFINITY, f64::max)
+    }
+}
+
+/// Does the face rise from an edge in the frame's plane away from the tool's faces there, as
+/// [`leaning_away`] says?
+fn leans_away(f: &mt::Face, frame: &Frame, support: &Support, tol: f64) -> bool {
+    let shapes: Vec<Option<Shape>> = f.edge_iter().map(|e| shape(&e, frame, tol)).collect();
+    let in_plane = |s: &&Option<Shape>| match s {
+        Some(Shape::Line(a, b)) => frame.height(*a).abs() <= tol && frame.height(*b).abs() <= tol,
+        Some(Shape::Arc { c, .. }) => frame.height(*c).abs() <= tol,
+        None => false,
+    };
+    let feet: Vec<&Option<Shape>> = shapes.iter().filter(in_plane).collect();
+    if feet.is_empty() {
+        return false;
+    }
+    let n = frame.n;
+    match surf_of(f, tol) {
+        Some(Surf::Plane { n: m, d: dm }) => feet.iter().any(|s| {
+            let Some(Shape::Line(a, b)) = s else { return false };
+            let (Some(t), Some(up)) = ((*b - *a).normalized(), (n - m * m.dot(n)).normalized()) else { return false };
+            let Some(side) = t.cross(n).normalized() else { return false };
+            // The face's plane holds the edge and climbs from it, by `up`.
+            if (m.dot(*a) - dm).abs() > tol || (m.dot(*b) - dm).abs() > tol || up.dot(n) <= 1e-9 {
+                return false;
+            }
+            [side, -side].into_iter().any(|nu| up.dot(nu) >= -1e-12 && support.reach(nu, *a) <= tol)
+        }),
+        Some(round @ (Surf::Cone { .. } | Surf::Cylinder { .. })) => feet.iter().any(|s| {
+            let Some(Shape::Arc { c, r, span }) = s else { return false };
+            // The axis, its point in the plane, the radius there and which way it changes upward.
+            let (a, o, rate, radius_at) = match round {
+                Surf::Cone { v, a, half, .. } => (a, v, half.tan(), None),
+                Surf::Cylinder { o, a, r, .. } => (a, o, 0.0, Some(r)),
+                _ => return false,
+            };
+            if a.dot(n).abs() < 1.0 - 1e-9 {
+                return false;
+            }
+            let along = -frame.height(o) / a.dot(n);
+            let centre = o + a * along;
+            let radius = radius_at.unwrap_or(along * rate);
+            if centre.dist(*c) > tol || (radius - r).abs() > tol || !(radius > tol) {
+                return false;
+            }
+            let widens = rate * a.dot(n).signum();
+            let slack = tol / r;
+            // The face lies within the arc's turn: each of its edges a segment along the axis or an arc about it.
+            let within = shapes.iter().all(|s| match s {
+                Some(Shape::Line(p, q)) => [*p, *q, (*p + *q) * 0.5].iter().all(|x| {
+                    let w = frame.flat(*x - *c);
+                    w.len() > tol && span.holds(frame.angle(w), slack)
+                }),
+                Some(Shape::Arc { c: o2, span: s2, .. }) => frame.flat(*o2 - *c).len() <= tol && s2.within(span, slack),
+                None => false,
+            });
+            within
+                && [1.0, -1.0].into_iter().any(|s: f64| widens * s >= 0.0 && support.reach_round(frame, *c, span, s) <= s * r + tol)
+        }),
+        _ => false,
     }
 }
 
