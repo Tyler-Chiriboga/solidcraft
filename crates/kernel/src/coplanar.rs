@@ -1007,9 +1007,10 @@ pub(crate) fn faces_touch(a: &Body, b: &Body) -> bool {
 /// step beside the underside of an overhang) are not this. `mesh` is `r`'s mesh; what counts is
 /// an area of the faces with nothing behind it, so that the few triangles along an edge where the
 /// mesh of a curved neighbour cuts the corner don't.
-pub(crate) fn has_skin(r: &Body, mesh: &solidcraft_geom::Mesh) -> bool {
+pub(crate) fn has_skin_within(r: &Body, mesh: &solidcraft_geom::Mesh, moved: f64) -> bool {
     let size = r.size();
-    let tol = (size * 1e-7).max(1e-9) * 10.0;
+    let moved = if moved.is_finite() { moved.max(0.0) } else { 0.0 };
+    let tol = (size * 1e-7).max(1e-9) * 10.0 + moved;
     let p = planes(r);
     if p.len() > MAX_SKIN_FACES {
         return false;
@@ -1023,7 +1024,8 @@ pub(crate) fn has_skin(r: &Body, mesh: &solidcraft_geom::Mesh) -> bool {
         return false;
     }
     let inside = mesh.inside_index();
-    let depth = (size * 1e-4).max(1e-6);
+    // Past the film a moved tool leaves: the point asked about lies behind both faces.
+    let depth = (size * 1e-4).max(1e-6) + 2.0 * moved;
     let mut open = 0.0;
     for (t, face) in mesh.triangles.iter().zip(&mesh.tri_face).take(100_000) {
         let (Some(n), Some([a, b, c])) = (paired.get(&(*face as usize)), mesh.tri(t)) else { continue };

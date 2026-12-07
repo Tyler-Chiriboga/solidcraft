@@ -1308,6 +1308,9 @@ where
             && b.union_lumps().is_ok()
             && crate::coplanar::faces_touch(a, b)
     };
+    // How far the tool was moved before the boolean whose result is checked (the last-resort
+    // nudge): a skin it leaves over a hole is a film that thick, not two faces in one plane.
+    let moved = std::cell::Cell::new(0.0_f64);
     let check = |r: &Body| -> (bool, f64) {
         if let Some(reason) = reach.as_ref().and_then(|reach| reach.runaway(r)) {
             reject(reason);
@@ -1319,7 +1322,7 @@ where
         if !bounds {
             return (false, v);
         }
-        if unfused(r) || crate::coplanar::has_skin(r, &mr) {
+        if unfused(r) || crate::coplanar::has_skin(r, &mr, moved.get()) {
             return (false, v);
         }
         let consistent = match &meshes {
@@ -1695,6 +1698,8 @@ where
                 transform(b, translation(screw) * sign, c, axis, 2e-6 * sign).and_then(|nb| Ok(boolean(a, &nb, op)?.map(|r| nudged(r, &nb, &counts))))
             })
         };
+        // The longest translation of the screws, and the turn over the tool's whole size.
+        moved.set(size * 2e-6 * 2.0);
         let mut used = 0;
         let (mut r, mut diagnostics) = nudge(used, 1.0);
         // A nudge that pushes a face into a curved face it only touched (a cut whose end lies
@@ -1770,6 +1775,7 @@ where
             Err(e) => last = format!("{last}; nudged: {e}"),
         }
     }
+    moved.set(0.0);
     // A join whose coincident planar faces cannot be pushed apart because the neighbours of one of them curve (a flange
     // flush with the end of a lofted tube): the faces are grown instead, and what the growth leaves beyond the plane is cut
     // off by editing the faces. After every route above, the nudge included, has failed, so that a join any of them takes

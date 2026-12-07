@@ -1055,6 +1055,46 @@ fn cut_up_to_the_plate_top_face_opens_the_hole() {
     assert!((removed - want).abs() < 0.01, "removed {removed} mm³, want {want}");
 }
 
+/// A pocket cut with a 45° taper (rounded corners, so its sides are cones), then a straight cut
+/// that starts on its floor with the floor's own outline. The faces can't be pushed apart (the
+/// cones begin at the outline), and the nudged tool left the floor whole over the second pocket,
+/// a film a ten-thousandth of a millimetre thick that no volume shows: the pocket read as cut
+/// and was closed. The cut either opens the pocket or is refused; it never keeps the floor.
+#[test]
+fn cut_from_a_tapered_pockets_floor_never_keeps_the_floor() {
+    for size in [40.0, 240.0] {
+        let rounded = |s: f64, r: f64| json!({"command": "sketch.rectangle.rounded", "params": {"p0": [-s / 2.0, -s / 2.0], "p1": [s / 2.0, s / 2.0], "radius": r}});
+        let script = json!({"commands": [
+            {"command": "solid.box", "params": {"length": size, "width": size, "height": 10, "center": [0, 0, 5], "body_name": "B"}},
+            {"command": "sketch.create", "params": {"plane": "XY", "offset": 10}},
+            rounded(24.0, 4.0),
+            {"command": "sketch.finish", "params": {}},
+            {"command": "solid.extrude", "params": {"distance": 2, "direction": "negative", "operation": "cut", "taper": "-45 deg"}},
+            {"command": "sketch.create", "params": {"plane": "XY", "offset": 8}},
+            rounded(20.0, 2.0),
+            {"command": "sketch.finish", "params": {}},
+            {"command": "solid.extrude", "params": {"distance": 3, "direction": "negative", "operation": "cut"}},
+        ]});
+        let mut s = Session::default();
+        if s.run_script(&script).is_err() || s.model.results.iter().any(|r| r.error.is_some()) {
+            continue;
+        }
+        let state = s.model.state();
+        let body = &state.body("B").unwrap().body;
+        assert!(body.validity().is_empty(), "size {size}: {:?}", body.validity());
+        // The first pocket's floor (z 8) is gone but for nothing; the second pocket's is at z 5.
+        let floor: Vec<f64> = body
+            .faces(1e-4)
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.plane_normal.is_some() && (f.centroid.z - 8.0).abs() < 1e-2)
+            .map(|f| f.area)
+            .filter(|a| *a > 1.0)
+            .collect();
+        assert!(floor.is_empty(), "size {size}: faces left at z 8, areas {floor:?} mm²");
+    }
+}
+
 fn replay_value(script: &Value) -> Session {
     let mut s = Session::default();
     s.run_script(script).unwrap();
