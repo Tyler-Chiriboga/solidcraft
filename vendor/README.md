@@ -51,6 +51,10 @@ Changes:
   holds what lies outside it. Faces with reversed surfaces (a revolved body's) counted the wrong
   way, and a void dropped every face outside it: a cut beside a sealed void came out empty or
   with the body gone. An OR keeps truck's count.
+- `transversal/loops_store/mod.rs`: `create_loops_stores` skips a pair of faces whose meshes'
+  bounding boxes miss each other (touching boxes still count, as in the triangle test) instead
+  of running the triangle sweep on it: such a pair has no interference, and most pairs of a
+  many-faced body and a small tool are like that.
 
 ## truck-geometry 0.5.0 (Apache-2.0, © RICOS Co. Ltd., https://github.com/ricosjp/truck)
 
