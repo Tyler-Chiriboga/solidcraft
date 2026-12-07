@@ -803,7 +803,61 @@ pub(crate) const NO_ROOM: &str = "coincident faces were left in place: pushing t
 /// coincident faces or the faces can't be pushed; the error [`NO_ROOM`] when a face would
 /// move through something that changes the result.
 pub(crate) fn boolean_apart(a: &Body, b: &Body, op: BoolOp) -> Option<Result<Option<Body>>> {
-    apart_with(a, b, op, false)
+    let r = apart_with(a, b, op, false);
+    // A tool pushed out of the face it ends in, whose sides then run through that face's
+    // outline (the tool has the outline of a pocket's floor), can leave the boolean nothing to
+    // take: the floor is sunk instead.
+    if op == BoolOp::Cut
+        && matches!(&r, Some(Ok(None)) | Some(Err(_)))
+        && let Some(sunk) = sunk_floor(a, b)
+    {
+        return Some(Ok(Some(sunk)));
+    }
+    r
+}
+
+/// A cut by a straight prism `b` whose top lies in a face of `a` with the face's very outline,
+/// the space over that face clear (as [`apart_with`] asks) and `a`'s material under it as deep
+/// as the prism goes: `a` with the face moved down by the prism's height, a strip standing
+/// on each of its edges ([`grow_faces_exact`]). Exact, with no boolean, and what the cut is:
+/// the prism the face sweeps is the tool. `None` where any of that is not so.
+fn sunk_floor(a: &Body, b: &Body) -> Option<Body> {
+    let coincident = coincident_planes(a, b);
+    let [(n, d, true)] = coincident.as_slice() else { return None };
+    let (n, d) = (*n, *d);
+    let size = a.size().max(b.size());
+    let tol = (size * 1e-7).max(1e-9);
+    let (skin, chord) = (tol * 10.0, size * 2e-4);
+    let (fa, fb) = (faces_in(a, n, d, skin), faces_in(b, n, d, skin));
+    let ([g], [f]) = (fa.as_slice(), fb.as_slice()) else { return None };
+    // The tool: a prism along n from its top in the plane down to some depth.
+    let u = n.any_perp();
+    let plane = solidcraft_geom::Plane::new(n * d, u, n.cross(u))?;
+    let (lo, hi) = crate::prism::prism_heights(b, n, &plane, skin)?;
+    let depth = hi - lo;
+    if hi.abs() > skin || !(depth > skin) {
+        return None;
+    }
+    if !crate::clearance::same_outline(a, *g, b, *f, n, d) {
+        return None;
+    }
+    let target = Clearance::new(a, chord)?;
+    let faces = in_plane(b, n, d, skin);
+    let leaning = crate::clearance::leaning_away(a, b, n, d);
+    // Nothing of `a` over the face, as deep as a pushed face would look ...
+    let clear = target.swept(&faces, n, skin, size * 0.0229 * 1.25) == Occupancy::Empty
+        || target.swept_except(&faces, n, skin, size * 0.0229 * 1.25, &leaning) == Occupancy::Empty;
+    // ... and all material under it, down to the prism's bottom: what the cut takes.
+    let under = crate::clearance::above(a, &leaning, n, d);
+    if !clear || target.swept_except(&faces, -n, skin, depth, &under) != Occupancy::Full {
+        return None;
+    }
+    let r = grow_faces_exact(a, n, d, -depth).ok()?;
+    // It takes the tool's volume (as measured: to a part in 1e7 of the body's).
+    let volume = |x: &Body| crate::measure(x).ok().map(|m| m.volume);
+    let (va, vb, vr) = (volume(a)?, volume(b)?, volume(&r)?);
+    let sound = r.validity().is_empty() && ((va - vr) - vb).abs() <= va.abs() * 1e-7 + vb.abs() * 1e-6 + skin;
+    sound.then(|| r.with_checked_history(None, &record::counts(&[a, b])))
 }
 
 /// [`boolean_apart`] for a join whose coincident faces cannot be pushed, because the neighbours of one of them curve

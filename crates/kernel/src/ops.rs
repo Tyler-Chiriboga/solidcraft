@@ -1698,8 +1698,10 @@ where
                 transform(b, translation(screw) * sign, c, axis, 2e-6 * sign).and_then(|nb| Ok(boolean(a, &nb, op)?.map(|r| nudged(r, &nb, &counts))))
             })
         };
-        // The longest translation of the screws, and the turn over the tool's whole size.
-        moved.set(size * 2e-6 * 2.0);
+        // The longest translation of the screws, and the turn over the tool's whole size. Only a
+        // cut leaves a film that thick over a hole where its tool ended in a face: a nudged join
+        // or intersection is checked as before.
+        moved.set(if op == BoolOp::Cut { size * 2e-6 * 2.0 } else { 0.0 });
         let mut used = 0;
         let (mut r, mut diagnostics) = nudge(used, 1.0);
         // A nudge that pushes a face into a curved face it only touched (a cut whose end lies

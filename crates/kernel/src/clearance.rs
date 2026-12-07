@@ -333,6 +333,66 @@ pub(crate) fn leaning_away(body: &Body, tool: &Body, n: Vec3, d: f64) -> Vec<u32
     crate::guard("faces leaning away from a plane", || Ok(leaning(body, tool, n, d, tol))).unwrap_or_default()
 }
 
+/// Do the face `fa` of `a` and the face `fb` of `b`, both lying in the plane `n · p = d`, have
+/// one outline: do the points of each one's edges lie on the other's? Their edges must be
+/// segments and arcs (sampled, each pinned down by its samples).
+pub(crate) fn same_outline(a: &Body, fa: usize, b: &Body, fb: usize, n: Vec3, d: f64) -> bool {
+    let size = a.size().max(b.size());
+    let tol = (size * 1e-7).max(1e-9) * 100.0;
+    crate::guard("one outline", || {
+        let Some(frame) = Frame::new(n, d) else { return Ok(false) };
+        let edges = |body: &Body, fi: usize| -> Option<(Vec<Shape>, Vec<Vec3>)> {
+            let f = body.solid.face_iter().nth(fi)?;
+            let (mut shapes, mut points) = (Vec::new(), Vec::new());
+            for e in f.edge_iter() {
+                let s = shape(&e, &frame, tol)?;
+                let pts = samples(&e, 16);
+                if pts.iter().any(|p| frame.height(*p).abs() > tol) {
+                    return None;
+                }
+                shapes.push(s);
+                points.extend(pts);
+            }
+            Some((shapes, points))
+        };
+        let (Some((sa, pa)), Some((sb, pb))) = (edges(a, fa), edges(b, fb)) else { return Ok(false) };
+        let on = |shapes: &[Shape], p: Vec3| shapes.iter().any(|s| dist_to(s, &frame, p) <= tol);
+        Ok(!pa.is_empty() && !pb.is_empty() && pa.iter().all(|p| on(&sb, *p)) && pb.iter().all(|p| on(&sa, *p)))
+    })
+    .unwrap_or(false)
+}
+
+/// How far `p` lies from the edge `s`.
+fn dist_to(s: &Shape, frame: &Frame, p: Vec3) -> f64 {
+    match s {
+        Shape::Line(a, b) => p.dist_to_segment(*a, *b),
+        Shape::Arc { c, r, span } => {
+            let w = frame.flat(p - *c);
+            let at = |angle: f64| *c + frame.dir(angle) * *r;
+            if w.len() > 0.0 && span.holds(frame.angle(w), 0.0) {
+                p.dist(at(frame.angle(w)))
+            } else {
+                p.dist(at(span.start)).min(p.dist(at(span.start + span.sweep)))
+            }
+        }
+    }
+}
+
+/// Those of the faces `faces` of `body` whose edges all lie at or above the plane `n · p = d`:
+/// planes, and the cones and cylinders [`leaning_away`] takes, then lie there whole.
+pub(crate) fn above(body: &Body, faces: &[u32], n: Vec3, d: f64) -> Vec<u32> {
+    let tol = (body.size() * 1e-7).max(1e-9) * 100.0;
+    crate::guard("faces above a plane", || {
+        let all: Vec<&mt::Face> = body.solid.face_iter().collect();
+        Ok(faces
+            .iter()
+            .copied()
+            .filter(|i| all.get(*i as usize).is_some_and(|f| f.edge_iter().all(|e| samples(&e, 16).iter().all(|p| n.dot(*p) - d >= -tol))))
+            .collect())
+    })
+    .unwrap_or_default()
+}
+
 /// The most faces [`leaning_away`] looks at.
 const MAX_LEANING_FACES: usize = 20_000;
 
@@ -572,8 +632,7 @@ fn leans_away(f: &mt::Face, frame: &Frame, support: &Support, tol: f64) -> bool 
                 Some(Shape::Arc { c: o2, span: s2, .. }) => frame.flat(*o2 - *c).len() <= tol && s2.within(span, slack),
                 None => false,
             });
-            within
-                && [1.0, -1.0].into_iter().any(|s: f64| widens * s >= 0.0 && support.reach_round(frame, *c, span, s) <= s * r + tol)
+            within && [1.0, -1.0].into_iter().any(|s: f64| widens * s >= 0.0 && support.reach_round(frame, *c, span, s) <= s * r + tol)
         }),
         _ => false,
     }

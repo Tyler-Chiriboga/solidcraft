@@ -198,10 +198,11 @@ fn floor_tool(s: f64, r: f64) -> (Body, f64) {
 /// The walls of a tapered pocket stand on its floor's outline and lean away from it: a tool
 /// ending in the floor with the floor's outline, or inside it, has room to move up through the
 /// pocket, though the mesh can't show it (the walls' triangles and the face's overlap where the
-/// cones begin). Its face is pushed, and the cut takes the floor's outline 3 deep and leaves no
-/// face at z = 8 but the rim an inset tool leaves. Sizes scale the tolerances (240: 6x the 40's).
+/// cones begin). The cut takes the tool's outline 3 deep and leaves no face at z = 8 but the rim
+/// an inset tool leaves: with the floor's own outline the pushed tool's sides run through the
+/// floor's edges, and the floor is sunk instead. Sizes scale the tolerances (240: 6x the 40's).
 #[test]
-fn a_cut_from_a_tapered_pockets_floor_pushes_its_face_up_through_the_pocket() {
+fn a_cut_from_a_tapered_pockets_floor_opens_the_pocket() {
     let narrowing = -std::f64::consts::FRAC_PI_4;
     for (size, inset) in [(40.0, 0.0), (240.0, 0.0), (240.0, 0.01)] {
         let pocketed = tapered_pocket(size, narrowing);
@@ -215,7 +216,13 @@ fn a_cut_from_a_tapered_pockets_floor_pushes_its_face_up_through_the_pocket() {
         assert!((removed - area * 3.0).abs() < 1e-3 * area, "size {size}, inset {inset}: removed {removed}, want {}, {how:?}", area * 3.0);
         assert!(used(&how, BooleanStrategy::CoplanarSeparation) && !used(&how, BooleanStrategy::ToolNudge), "{how:?}");
         assert!(r.validity().is_empty() && r.lumps().unwrap().len() == 1, "size {size}: {:?}", r.validity());
-        let left: f64 = r.faces(1e-4).unwrap().iter().filter(|f| f.plane_normal.is_some_and(|n| n.z > 0.999) && (f.centroid.z - 8.0).abs() < 1e-3).map(|f| f.area).sum();
+        let left: f64 = r
+            .faces(1e-4)
+            .unwrap()
+            .iter()
+            .filter(|f| f.plane_normal.is_some_and(|n| n.z > 0.999) && (f.centroid.z - 8.0).abs() < 1e-3)
+            .map(|f| f.area)
+            .sum();
         let rim = rounded_square(20.0, 2.0).1 - area;
         assert!((left - rim).abs() < 1e-3, "size {size}, inset {inset}: {left} mm² left at z 8, want {rim}");
     }
