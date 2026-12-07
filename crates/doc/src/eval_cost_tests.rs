@@ -18,10 +18,20 @@ use crate::*;
 pub(super) struct Counts {
     pub moved: usize,
     pub digested: usize,
+    /// Cut and intersection booleans of a feature against a target (one per tool, or per group
+    /// of tools joined as one).
+    pub cuts: usize,
 }
 
 thread_local! {
-    static COUNTS: Cell<Counts> = const { Cell::new(Counts { moved: 0, digested: 0 }) };
+    static COUNTS: Cell<Counts> = const { Cell::new(Counts { moved: 0, digested: 0, cuts: 0 }) };
+    /// Cut a pattern's copies one at a time, as before they were cut in groups: what the
+    /// grouped cut is compared with.
+    static ONE_BY_ONE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn one_by_one() -> bool {
+    ONE_BY_ONE.with(Cell::get)
 }
 
 pub(super) fn count(f: impl FnOnce(&mut Counts)) {
@@ -158,4 +168,97 @@ fn an_imported_file_is_fingerprinted_by_its_text() {
     assert_ne!(after.last(), before.last());
     assert_eq!(model.last_recomputed, 1);
     assert_eq!(model.state().bodies.len(), 3);
+}
+
+/// A 60 x 50 x 10 plate with `pocket` cut into its top at x 5, y 5 and patterned `nx` by `ny`,
+/// `pitch` apart: at a pitch of the pocket's own size the copies touch their neighbours.
+fn pocket_grid(pocket: FeatureKind, nx: usize, ny: usize, pitch: f64) -> Document {
+    let mut doc = Document::new("pocket grid");
+    let plate = FeatureKind::Box {
+        corner: point_expr(Vec3::ZERO),
+        length: "60".into(),
+        width: "50".into(),
+        height: "10".into(),
+        operation: Operation::NewBody,
+    };
+    doc.add_feature(plate, Some("Plate")).unwrap();
+    doc.add_feature(pocket, Some("Pocket")).unwrap();
+    let pattern = PatternKind::Rectangular {
+        dir1: Vec3::X.into(),
+        count1: nx.to_string().into(),
+        spacing1: format!("{pitch} mm").into(),
+        dir2: Some(Vec3::Y.into()),
+        count2: Some(ny.to_string().into()),
+        spacing2: Some(format!("{pitch} mm").into()),
+        alignment: Default::default(),
+        alignment2: Default::default(),
+        reversed: false,
+        reversed2: false,
+    };
+    doc.add_feature(FeatureKind::Pattern { features: vec!["Pocket".into()], pattern, bodies: Vec::new() }, Some("Grid")).unwrap();
+    doc
+}
+
+fn square_pocket(size: f64) -> FeatureKind {
+    // Standing out of the top, so no face of the pocket lies in the plate's top.
+    FeatureKind::Box {
+        corner: point_expr(Vec3::new(5.0, 5.0, 6.0)),
+        length: format!("{size}").into(),
+        width: format!("{size}").into(),
+        height: "6".into(),
+        operation: Operation::Cut,
+    }
+}
+
+fn round_pocket(radius: f64) -> FeatureKind {
+    FeatureKind::Cylinder {
+        base: point_expr(Vec3::new(5.0 + radius, 5.0 + radius, 6.0)),
+        axis: Vec3::Z.into(),
+        radius: format!("{radius}").into(),
+        height: "6".into(),
+        operation: Operation::Cut,
+    }
+}
+
+/// What the pattern made: volume, face count, the names of the faces named from exact history
+/// (sorted), how many are named from geometry instead (a primitive's side, which has no role,
+/// is named by its place in the body's faces), and the cut booleans the evaluation ran.
+fn pattern_outcome(doc: &Document, one_by_one: bool) -> (f64, usize, Vec<String>, usize, usize) {
+    ONE_BY_ONE.with(|c| c.set(one_by_one));
+    let mut model = Model::new();
+    let work = counted(|| model.evaluate(doc));
+    ONE_BY_ONE.with(|c| c.set(false));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    let bodies = &model.state().bodies;
+    assert_eq!(bodies.len(), 1);
+    let body = &bodies[0];
+    let volume = kernel::measure(&body.body).unwrap().volume;
+    let names = crate::naming::face_names(body);
+    let mut exact: Vec<String> = (0..names.len()).filter(|i| crate::naming::face_name_exact(body, *i)).map(|i| names[i].clone()).collect();
+    exact.sort();
+    let inexact = names.len() - exact.len();
+    (volume, body.body.face_count(), exact, inexact, work.cuts)
+}
+
+/// A pattern of cuts whose copies touch (pockets edge to edge, a Gridfinity baseplate's cells)
+/// is cut a group of copies clear of each other at a time: the same result, face for face and
+/// name for name, as cutting each copy in turn, for a number of booleans bounded by the groups
+/// (four in a grid) instead of growing with the copies.
+#[test]
+fn a_pattern_of_touching_cuts_is_cut_in_groups_with_the_same_result() {
+    // Square pockets share their walls' planes; round ones touch along a line.
+    for (what, pocket, pitch, named) in [("square", square_pocket(10.0), 10.0, 11), ("round", round_pocket(4.0), 8.0, 0)] {
+        let (nx, ny) = (5, 4);
+        let doc = pocket_grid(pocket, nx, ny, pitch);
+        let (v1, f1, n1, i1, cuts1) = pattern_outcome(&doc, true);
+        let (v, f, n, i, cuts) = pattern_outcome(&doc, false);
+        // The seed pocket, then one boolean per copy before; one per group now.
+        assert_eq!(cuts1, nx * ny, "{what}");
+        assert!(cuts <= 1 + 4, "{what}: {cuts} cuts");
+        assert!((v - v1).abs() <= 1e-6 * v1, "{what}: {v} vs {v1}");
+        assert_eq!(f, f1, "{what}");
+        assert_eq!(n, n1, "{what}");
+        assert_eq!(i, i1, "{what}");
+        assert!(n.len() >= named, "{what}: {n:?}");
+    }
 }

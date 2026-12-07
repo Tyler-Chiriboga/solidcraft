@@ -590,6 +590,17 @@ where
     let mut poly_loops_store1: LoopsStore<_, _> = poly_shell1.face_iter().collect();
     let store0_len = geom_loops_store0.len();
     let store1_len = geom_loops_store1.len();
+    // A face pair whose meshes' bounding boxes miss each other has no interference: skip the
+    // triangle sweep for it. Most pairs of a many-faced body and a small tool are like that.
+    let mesh_box = |face: &Face<Point3, PolylineCurve, Option<PolygonMesh>>| {
+        face.surface().map(|mesh| mesh.positions().iter().collect::<BoundingBox<Point3>>())
+    };
+    let boxes0: Vec<_> = poly_shell0.face_iter().map(mesh_box).collect();
+    let boxes1: Vec<_> = poly_shell1.face_iter().map(mesh_box).collect();
+    let boxes_miss = |i: usize, j: usize| match (boxes0.get(i), boxes1.get(j)) {
+        (Some(Some(b0)), Some(Some(b1))) => (0..3).any(|k| b0.max()[k] < b1.min()[k] || b1.max()[k] < b0.min()[k]),
+        _ => false,
+    };
     (0..store0_len)
         .flat_map(move |i| (0..store1_len).map(move |j| (i, j)))
         .try_for_each(|(face_index0, face_index1)| {
@@ -600,6 +611,9 @@ where
             let meeting = [geom_shell0[face_index0].id(), geom_shell1[face_index1].id()];
             let polygon0 = crate::tr!(poly_shell0[face_index0].surface(), "polygon0");
             let polygon1 = crate::tr!(poly_shell1[face_index1].surface(), "polygon1");
+            if boxes_miss(face_index0, face_index1) {
+                return Some(());
+            }
             intersection_curve::intersection_curves(
                 surface0.clone(),
                 &polygon0,

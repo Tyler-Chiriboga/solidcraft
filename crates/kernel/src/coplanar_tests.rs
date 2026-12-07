@@ -154,3 +154,130 @@ fn trimming_at_a_plane_with_nothing_beyond_it() {
     assert!((measure(&same).unwrap().volume - measured).abs() < measured * 1e-9);
     assert!(crate::coplanar::trim_exact(&dome, -Vec3::Z, 5.0).is_err());
 }
+
+/// An `s` x `s` square about the origin with its corners rounded by `r` (lines and quarter
+/// circles), and its area.
+fn rounded_square(s: f64, r: f64) -> (solidcraft_geom::Region2, f64) {
+    use solidcraft_geom::{Loop2, Region2, Seg2, Vec2};
+    use std::f64::consts::FRAC_PI_2 as Q;
+    let (h, k) = (s / 2.0, s / 2.0 - r);
+    let arc = |x: f64, y: f64, start: f64| Seg2::Arc { center: Vec2::new(x, y), radius: r, start, sweep: Q };
+    let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+    let segs = vec![
+        line((-k, -h), (k, -h)),
+        arc(k, -k, -Q),
+        line((h, -k), (h, k)),
+        arc(k, k, 0.0),
+        line((k, h), (-k, h)),
+        arc(-k, k, Q),
+        line((-h, k), (-h, -k)),
+        arc(-k, -k, 2.0 * Q),
+    ];
+    (Region2 { outer: Loop2 { segs }, holes: vec![] }, s * s - (4.0 - std::f64::consts::PI) * r * r)
+}
+
+/// A `size` x `size` x 10 block (top at z = 10) with a pocket 2 deep cut from its top with a
+/// 45° taper: 24 x 24 (r 4) at the top, its floor 20 x 20 (r 2) at z = 8, its corners cones.
+/// `taper` < 0 narrows the pocket downward as that; > 0 widens it (an undercut).
+fn tapered_pocket(size: f64, taper: f64) -> Body {
+    let h = size / 2.0;
+    let block = box_solid(Vec3::new(-h, -h, 0.0), Vec3::new(h, h, 10.0)).unwrap();
+    let (mouth, _) = rounded_square(24.0, 4.0);
+    // From 1 above the top (the sides run on through it) down to z = 8.
+    let tool = extrude_tapered_between(&solidcraft_geom::Plane::XY.offset(10.0), &mouth, -1.0, 2.0, 0.0, -1.0, taper).unwrap();
+    boolean(&block, &tool, BoolOp::Cut).unwrap().unwrap()
+}
+
+/// A straight tool `s` x `s` (r `r`) from the plane z = 8 down to z = 5, and its section's area.
+fn floor_tool(s: f64, r: f64) -> (Body, f64) {
+    let (region, area) = rounded_square(s, r);
+    let tool = extrude(&solidcraft_geom::Plane::XY, &[region], 5.0, 8.0).unwrap().into_iter().next().unwrap();
+    (tool, area)
+}
+
+/// The walls of a tapered pocket stand on its floor's outline and lean away from it: a tool
+/// ending in the floor with the floor's outline, or inside it, has room to move up through the
+/// pocket, though the mesh can't show it (the walls' triangles and the face's overlap where the
+/// cones begin). The cut takes the tool's outline 3 deep and leaves no face at z = 8 but the rim
+/// an inset tool leaves: with the floor's own outline the pushed tool's sides run through the
+/// floor's edges, and the floor is sunk instead. Sizes scale the tolerances (240: 6x the 40's).
+#[test]
+fn a_cut_from_a_tapered_pockets_floor_opens_the_pocket() {
+    let narrowing = -std::f64::consts::FRAC_PI_4;
+    for (size, inset) in [(40.0, 0.0), (240.0, 0.0), (240.0, 0.01)] {
+        let pocketed = tapered_pocket(size, narrowing);
+        let (tool, area) = floor_tool(20.0 - 2.0 * inset, 2.0);
+        // Four planes and four cones lean away from the tool's face.
+        let leaning = crate::clearance::leaning_away(&pocketed, &tool, Vec3::Z, 8.0);
+        assert_eq!(leaning.len(), 8, "size {size}, inset {inset}: {leaning:?}");
+        let (r, how) = capture_boolean_diagnostics(|| boolean(&pocketed, &tool, BoolOp::Cut));
+        let r = r.unwrap().unwrap();
+        let removed = measure(&pocketed).unwrap().volume - measure(&r).unwrap().volume;
+        assert!((removed - area * 3.0).abs() < 1e-3 * area, "size {size}, inset {inset}: removed {removed}, want {}, {how:?}", area * 3.0);
+        assert!(used(&how, BooleanStrategy::CoplanarSeparation) && !used(&how, BooleanStrategy::ToolNudge), "{how:?}");
+        assert!(r.validity().is_empty() && r.lumps().unwrap().len() == 1, "size {size}: {:?}", r.validity());
+        let left: f64 = r
+            .faces(1e-4)
+            .unwrap()
+            .iter()
+            .filter(|f| f.plane_normal.is_some_and(|n| n.z > 0.999) && (f.centroid.z - 8.0).abs() < 1e-3)
+            .map(|f| f.area)
+            .sum();
+        let rim = rounded_square(20.0, 2.0).1 - area;
+        assert!((left - rim).abs() < 1e-3, "size {size}, inset {inset}: {left} mm² left at z 8, want {rim}");
+    }
+}
+
+/// What does not lean away from the tool's face is not taken for clear: walls of a pocket that
+/// widens downward (they hang over the floor), walls a tool sticking out past the floor's
+/// outline reaches beyond, and a rib standing on the floor across the tool.
+#[test]
+fn walls_over_the_tools_face_are_not_clear() {
+    let size = 240.0;
+    let (tool, _) = floor_tool(20.0, 2.0);
+    // An undercut pocket, 24 x 24 at the top and 28 x 28 (r 6) at its floor: its walls lean in
+    // over the floor. They stay clear of this tool (4 mm inside their feet), but that is for the
+    // mesh to show: leaning in, they are not shown clear here.
+    let undercut = tapered_pocket(size, std::f64::consts::FRAC_PI_4);
+    assert!(crate::clearance::leaning_away(&undercut, &tool, Vec3::Z, 8.0).is_empty());
+    // The tool 0.02 wider than the floor: its face reaches past the walls' feet.
+    let pocketed = tapered_pocket(size, -std::f64::consts::FRAC_PI_4);
+    let (wide, _) = floor_tool(20.02, 2.0);
+    assert!(crate::clearance::leaning_away(&pocketed, &wide, Vec3::Z, 8.0).is_empty());
+    // A rib 4 x 21 x 1 on the floor, across it: its sides stand on the floor inside the tool's
+    // outline, and the cut leaves it whole (or is refused), never takes it.
+    let rib = box_solid(Vec3::new(-2.0, -10.5, 8.0), Vec3::new(2.0, 10.5, 9.0)).unwrap();
+    let ribbed = boolean(&pocketed, &rib, BoolOp::Union).unwrap().unwrap();
+    let leaning = crate::clearance::leaning_away(&ribbed, &tool, Vec3::Z, 8.0);
+    let faces: Vec<&truck_modeling::Face> = ribbed.solid.face_iter().collect();
+    for i in &leaning {
+        // Whatever leans away is not one of the rib's sides x = ±2.
+        let f = faces[*i as usize];
+        if let truck_modeling::Surface::Plane(p) = f.oriented_surface() {
+            let n = p.normal();
+            assert!(n.x.abs() < 0.999 || (p.origin().x.abs() - 2.0).abs() > 1e-6, "a rib side was taken for clear");
+        }
+    }
+    let (r, how) = capture_boolean_diagnostics(|| boolean(&ribbed, &tool, BoolOp::Cut));
+    if let Ok(Some(r)) = r {
+        let removed = measure(&ribbed).unwrap().volume - measure(&r).unwrap().volume;
+        let want = rounded_square(20.0, 2.0).1 * 3.0;
+        assert!((removed - want).abs() < 1e-3 * want, "removed {removed}, want {want}, {how:?}");
+    }
+}
+
+/// A block with a pocket from below that stops 0.4 µm under its top: the film a nudged cut
+/// leaves where its tool ended on a face. Not two faces in one plane, but a skin for a tool
+/// that was moved that far; a roof a millimetre thick is none either way.
+#[test]
+fn a_film_over_a_pocket_is_a_skin_after_a_nudge() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 5.0)).unwrap();
+    for (roof, skin) in [(4e-4, true), (1.0, false)] {
+        let pocket = box_solid(Vec3::new(3.0, 3.0, -1.0), Vec3::new(7.0, 7.0, 5.0 - roof)).unwrap();
+        let r = boolean(&block, &pocket, BoolOp::Cut).unwrap().unwrap();
+        let mesh = r.tessellate_with(r.size() * 5e-4, true).unwrap();
+        // Moved 0.5 µm: a little more than the film is thick.
+        let moved = 5e-4;
+        assert_eq!(crate::coplanar::has_skin(&r, &mesh, moved), skin, "roof {roof}");
+    }
+}

@@ -1308,6 +1308,9 @@ where
             && b.union_lumps().is_ok()
             && crate::coplanar::faces_touch(a, b)
     };
+    // How far the tool was moved before the boolean whose result is checked (the last-resort
+    // nudge): a skin it leaves over a hole is a film that thick, not two faces in one plane.
+    let moved = std::cell::Cell::new(0.0_f64);
     let check = |r: &Body| -> (bool, f64) {
         if let Some(reason) = reach.as_ref().and_then(|reach| reach.runaway(r)) {
             reject(reason);
@@ -1319,7 +1322,7 @@ where
         if !bounds {
             return (false, v);
         }
-        if unfused(r) || crate::coplanar::has_skin(r, &mr) {
+        if unfused(r) || crate::coplanar::has_skin(r, &mr, moved.get()) {
             return (false, v);
         }
         let consistent = match &meshes {
@@ -1695,6 +1698,10 @@ where
                 transform(b, translation(screw) * sign, c, axis, 2e-6 * sign).and_then(|nb| Ok(boolean(a, &nb, op)?.map(|r| nudged(r, &nb, &counts))))
             })
         };
+        // The longest translation of the screws, and the turn over the tool's whole size. Only a
+        // cut leaves a film that thick over a hole where its tool ended in a face: a nudged join
+        // or intersection is checked as before.
+        moved.set(if op == BoolOp::Cut { size * 2e-6 * 2.0 } else { 0.0 });
         let mut used = 0;
         let (mut r, mut diagnostics) = nudge(used, 1.0);
         // A nudge that pushes a face into a curved face it only touched (a cut whose end lies
@@ -1770,6 +1777,7 @@ where
             Err(e) => last = format!("{last}; nudged: {e}"),
         }
     }
+    moved.set(0.0);
     // A join whose coincident planar faces cannot be pushed apart because the neighbours of one of them curve (a flange
     // flush with the end of a lofted tube): the faces are grown instead, and what the growth leaves beyond the plane is cut
     // off by editing the faces. After every route above, the nudge included, has failed, so that a join any of them takes
@@ -2019,17 +2027,7 @@ fn union_apart_untimed(bodies: &[Body]) -> Result<Option<Body>> {
     if bodies.len() < 2 || bodies.len() > 10_000 || bodies.iter().any(Body::is_mesh) {
         return Ok(None);
     }
-    let mut boxes = Vec::with_capacity(bodies.len());
-    for b in bodies {
-        // A coarse mesh is enough: the chord tolerance bounds how far the true surface lies
-        // outside it, and the box grows by twice that.
-        let tol = (b.size() * 0.02).max(1e-3);
-        let bb = b.tessellate(tol)?.bounds();
-        if bb.is_empty() {
-            return Ok(None);
-        }
-        boxes.push(bb.inflated(2.0 * tol));
-    }
+    let Some(boxes) = clear_boxes(bodies)? else { return Ok(None) };
     // Sweep along x: only boxes whose x ranges overlap are compared.
     let mut order: Vec<usize> = (0..boxes.len()).collect();
     order.sort_by(|&i, &j| boxes.get(i).map(|b| b.min.x).unwrap_or(0.0).total_cmp(&boxes.get(j).map(|b| b.min.x).unwrap_or(0.0)));
@@ -2046,6 +2044,137 @@ fn union_apart_untimed(bodies: &[Body]) -> Result<Option<Body>> {
         }
     }
     join_apart(bodies)
+}
+
+/// Boxes around `bodies` that hold each body whole: from a coarse mesh, grown by twice its chord
+/// tolerance (which bounds how far the true surface lies outside the mesh). `None` when a body
+/// meshes to nothing.
+fn clear_boxes(bodies: &[Body]) -> Result<Option<Vec<solidcraft_geom::Aabb3>>> {
+    let mut boxes = Vec::with_capacity(bodies.len());
+    for b in bodies {
+        let tol = (b.size() * 0.02).max(1e-3);
+        let bb = b.tessellate(tol)?.bounds();
+        if bb.is_empty() {
+            return Ok(None);
+        }
+        boxes.push(bb.inflated(2.0 * tol));
+    }
+    Ok(Some(boxes))
+}
+
+/// The most box pairs [`apart_groups`] compares before it gives up on grouping.
+const MAX_GROUP_PAIRS: usize = 4_000_000;
+
+/// `bodies` (by index) in groups whose members are clearly apart from each other, as
+/// [`union_apart`] tells it: each group can be joined with [`join_apart`] and used as one tool.
+/// Touching neighbours (the copies of a pattern whose outlines meet) go to different groups, so a
+/// row of copies falls into two groups and a grid into four. Groups are in the order of their
+/// first members, members in index order. `None` for a mesh, a body that meshes to nothing or
+/// too many bodies or close pairs: the caller takes the bodies one at a time.
+pub fn apart_groups(bodies: &[Body]) -> Result<Option<Vec<Vec<usize>>>> {
+    crate::profile::timed(crate::profile::Kind::Boolean, || apart_groups_untimed(bodies))
+}
+
+fn apart_groups_untimed(bodies: &[Body]) -> Result<Option<Vec<Vec<usize>>>> {
+    if bodies.is_empty() || bodies.len() > 10_000 || bodies.iter().any(Body::is_mesh) {
+        return Ok(None);
+    }
+    let Some(boxes) = clear_boxes(bodies)? else { return Ok(None) };
+    let meet =
+        |a: &solidcraft_geom::Aabb3, b: &solidcraft_geom::Aabb3| a.min.y <= b.max.y && b.min.y <= a.max.y && a.min.z <= b.max.z && b.min.z <= a.max.z;
+    // Neighbours by a sweep along x: only boxes whose x ranges overlap are compared.
+    let mut order: Vec<usize> = (0..boxes.len()).collect();
+    order.sort_by(|&i, &j| boxes.get(i).map_or(0.0, |b| b.min.x).total_cmp(&boxes.get(j).map_or(0.0, |b| b.min.x)));
+    let mut near: Vec<Vec<usize>> = vec![Vec::new(); boxes.len()];
+    let mut pairs = 0usize;
+    for (k, &i) in order.iter().enumerate() {
+        let Some(a) = boxes.get(i) else { continue };
+        for &j in order.iter().skip(k + 1) {
+            let Some(b) = boxes.get(j) else { continue };
+            if b.min.x > a.max.x {
+                break;
+            }
+            pairs += 1;
+            if pairs > MAX_GROUP_PAIRS {
+                return Ok(None);
+            }
+            if meet(a, b) {
+                if let Some(n) = near.get_mut(i) {
+                    n.push(j);
+                }
+                if let Some(n) = near.get_mut(j) {
+                    n.push(i);
+                }
+            }
+        }
+    }
+    // Copies laid out in rows and columns (a pattern's) touch only the next along each way, so
+    // the parity of their row, column and layer parts them: two groups for a row, four for a
+    // grid. Plain greedy colouring in index order needs more there (a grid missing its first
+    // copy, the seed, takes five). Each parity group is checked, and split greedily where its
+    // members are not apart after all (a circular pattern); the fewer groups win.
+    let centre = |i: usize, axis: usize| {
+        boxes.get(i).map_or(0.0, |b| {
+            let c = (b.min + b.max) * 0.5;
+            [c.x, c.y, c.z].get(axis).copied().unwrap_or(0.0)
+        })
+    };
+    let size = boxes.iter().map(|b| (b.max - b.min).len()).fold(0.0, f64::max);
+    let eps = (size * 1e-3).max(1e-9);
+    let mut key = vec![0usize; boxes.len()];
+    for axis in 0..3 {
+        let mut along: Vec<usize> = (0..boxes.len()).collect();
+        along.sort_by(|&i, &j| centre(i, axis).total_cmp(&centre(j, axis)));
+        let mut rank = 0usize;
+        let mut last: Option<f64> = None;
+        for i in along {
+            let c = centre(i, axis);
+            if last.is_some_and(|l| c - l > eps) {
+                rank += 1;
+            }
+            last = Some(c);
+            if let Some(k) = key.get_mut(i) {
+                *k |= (rank % 2) << axis;
+            }
+        }
+    }
+    let mut by_parity: Vec<Vec<usize>> = Vec::new();
+    let mut slot = [usize::MAX; 8];
+    for (i, k) in key.iter().enumerate() {
+        let Some(s) = slot.get_mut(*k) else { continue };
+        if *s == usize::MAX {
+            *s = by_parity.len();
+            by_parity.push(Vec::new());
+        }
+        if let Some(g) = by_parity.get_mut(*s) {
+            g.push(i);
+        }
+    }
+    let parity: Vec<Vec<usize>> = by_parity.iter().flat_map(|g| greedy_groups(g, &near)).collect();
+    let all: Vec<usize> = (0..boxes.len()).collect();
+    let greedy = greedy_groups(&all, &near);
+    let mut groups = if parity.len() <= greedy.len() { parity } else { greedy };
+    groups.sort_by_key(|g| g.first().copied().unwrap_or(usize::MAX));
+    Ok(Some(groups))
+}
+
+/// `members` coloured greedily in their order: each takes the first group none of its
+/// neighbours (`near`, by index) is in.
+fn greedy_groups(members: &[usize], near: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut colour: HashMap<usize, usize> = HashMap::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for &i in members {
+        let taken: std::collections::BTreeSet<usize> = near.get(i).into_iter().flatten().filter_map(|j| colour.get(j).copied()).collect();
+        let c = (0..=groups.len()).find(|c| !taken.contains(c)).unwrap_or(groups.len());
+        if c == groups.len() {
+            groups.push(Vec::new());
+        }
+        if let Some(g) = groups.get_mut(c) {
+            g.push(i);
+        }
+        colour.insert(i, c);
+    }
+    groups
 }
 
 /// Bodies the caller knows are apart (no two meet or touch), as one body of several pieces,

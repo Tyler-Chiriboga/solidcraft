@@ -722,6 +722,12 @@ pub(crate) fn wall_along(surface: &mt::Surface, d: Vec3, tol: f64, remaining: &m
     false
 }
 
+/// The heights over `plane` of the bottom and top caps of `b`, if it is a straight prism along
+/// `d` (its walls along `d`, all its bottom caps at one height and all its top caps at another).
+pub(crate) fn prism_heights(b: &Body, d: Vec3, plane: &Plane, tol: f64) -> Option<(f64, f64)> {
+    prism_tagged(b, d, plane, tol, &LazyIndex::new(b, 0)).map(|p| (p.lo, p.hi))
+}
+
 /// The body as a prism along `d` (unit), seen in `plane` (normal `d`).
 #[cfg(test)]
 fn prism_of(b: &Body, d: Vec3, plane: &Plane, tol: f64) -> Option<Prism> {

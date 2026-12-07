@@ -1879,23 +1879,140 @@ fn apply_op(state: &mut ModelState, f: &Feature, tools: Vec<Body>, op: Operation
     apply_traced(state, f, tools.into_iter().map(Traced::unnamed).collect(), op, targets)
 }
 
+/// A cut's tool: one body, or several clear of each other joined as one (`parts`, the tools it
+/// was joined from, cut one at a time instead when the joined tool fails).
+struct CutTool {
+    tool: Traced,
+    parts: Vec<Traced>,
+    /// The places in the feature's list of tools of what it is made of, in its order.
+    of: Vec<usize>,
+}
+
+impl CutTool {
+    fn one(tool: Traced, at: usize) -> CutTool {
+        CutTool { tool, parts: Vec::new(), of: vec![at] }
+    }
+
+    /// The tools in their order, each on its own.
+    fn each(tools: Vec<Traced>) -> Vec<CutTool> {
+        tools.into_iter().enumerate().map(|(at, t)| CutTool::one(t, at)).collect()
+    }
+
+    /// `tools` (at places `of`) joined as one (each piece's faces keep the names of the tool it
+    /// is), when they are apart; else each on its own.
+    fn joined(tools: Vec<Traced>, of: Vec<usize>) -> Vec<CutTool> {
+        let bodies: Vec<Body> = tools.iter().map(|t| t.body.clone()).collect();
+        match kernel::join_apart(&bodies) {
+            Ok(Some(one)) => vec![CutTool { tool: Traced::step(one, &tools.iter().collect::<Vec<_>>()), parts: tools, of }],
+            _ => tools.into_iter().zip(of).map(|(t, at)| CutTool::one(t, at)).collect(),
+        }
+    }
+
+    /// `a` cut (or intersected) by this tool; the parts one at a time where the joined tool fails.
+    fn apply(&self, a: Traced, bop: BoolOp) -> Result<Option<Traced>> {
+        if self.parts.is_empty() {
+            return cut_by(a, &self.tool, bop);
+        }
+        #[cfg(test)]
+        cost_tests::count(|c| c.cuts += 1);
+        if let Ok(r) = kernel::boolean(&a.body, &self.tool.body, bop) {
+            return Ok(r.map(|r| Traced::step(r, &[&a, &self.tool])));
+        }
+        let mut acc = Some(a);
+        for t in &self.parts {
+            acc = match acc {
+                Some(a) => cut_by(a, t, bop)?,
+                None => None,
+            };
+        }
+        Ok(acc)
+    }
+}
+
+/// `a` cut (or intersected) by `t`.
+fn cut_by(a: Traced, t: &Traced, bop: BoolOp) -> Result<Option<Traced>> {
+    #[cfg(test)]
+    cost_tests::count(|c| c.cuts += 1);
+    Ok(kernel::boolean(&a.body, &t.body, bop)?.map(|r| Traced::step(r, &[&a, t])))
+}
+
 /// Many cut tools clear of each other (a pattern's copies, the circles of a vent field in one
 /// sketch) as one tool of many pieces, so the target is cut once instead of rebuilding an ever
 /// more complex body for every tool (#261, #368). Tools that may meet are left as they are.
-fn clear_tools_as_one(tools: Vec<Traced>) -> Vec<Traced> {
+fn clear_tools_as_one(tools: Vec<Traced>) -> Vec<CutTool> {
     if tools.len() < 8 {
-        return tools;
+        return CutTool::each(tools);
     }
     let bodies: Vec<Body> = tools.iter().map(|t| t.body.clone()).collect();
     match kernel::union_apart(&bodies) {
         // Each piece's faces keep the names of the tool it is.
-        Ok(Some(one)) => vec![Traced::step(one, &tools.iter().collect::<Vec<_>>())],
-        _ => tools,
+        Ok(Some(one)) => {
+            let of = (0..tools.len()).collect();
+            vec![CutTool { tool: Traced::step(one, &tools.iter().collect::<Vec<_>>()), parts: tools, of }]
+        }
+        _ => CutTool::each(tools),
     }
+}
+
+/// A pattern's or mirror's copies of a cut tool in groups clear of each other, each group joined
+/// as one tool: copies whose outlines touch (a grid of pockets edge to edge) are never all apart,
+/// so [`clear_tools_as_one`] left them one boolean each against an ever larger body, a cost that
+/// grew with the square of the copies. In groups (two for a row, four for a grid) it grows with
+/// the copies. The order of a cut's tools does not change what it removes, and the result's
+/// lineage is put back in the copies' order ([`in_tool_order`]).
+fn copies_in_groups(tools: Vec<Traced>) -> Vec<CutTool> {
+    #[cfg(test)]
+    if cost_tests::one_by_one() {
+        return CutTool::each(tools);
+    }
+    if tools.len() < 2 {
+        return CutTool::each(tools);
+    }
+    let bodies: Vec<Body> = tools.iter().map(|t| t.body.clone()).collect();
+    let Ok(Some(groups)) = kernel::apart_groups(&bodies) else { return clear_tools_as_one(tools) };
+    let mut slots: Vec<Option<Traced>> = tools.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(groups.len());
+    for group in groups {
+        let members: Vec<(usize, Traced)> = group.iter().filter_map(|i| slots.get_mut(*i).and_then(Option::take).map(|t| (*i, t))).collect();
+        if members.len() < 2 {
+            out.extend(members.into_iter().map(|(at, t)| CutTool::one(t, at)));
+            continue;
+        }
+        let (of, parts): (Vec<usize>, Vec<Traced>) = members.into_iter().unzip();
+        out.extend(CutTool::joined(parts, of));
+    }
+    // Every tool is in one group; any the groups missed are cut on their own.
+    out.extend(slots.into_iter().enumerate().filter_map(|(at, t)| t.map(|t| CutTool::one(t, at))));
+    out
+}
+
+/// `cut`, the target `before` cut by `tools` (whose lineages had `lens` operands, by place in
+/// the feature's list), with its lineage over the tools in the list's order, as cutting them
+/// one at a time in that order makes it: where a face is made of pieces of several tools'
+/// faces (pockets edge to edge share their walls' planes), it is named after the first.
+fn in_tool_order(cut: Traced, before: usize, tools: &[CutTool], lens: &[usize]) -> Traced {
+    let seq: Vec<usize> = tools.iter().flat_map(|t| t.of.iter().copied()).collect();
+    if seq.windows(2).all(|w| matches!(w, [a, b] if a < b)) {
+        return cut;
+    }
+    let block: Option<Vec<usize>> = seq.iter().map(|i| lens.get(*i).copied()).collect();
+    let mut order: Vec<usize> = (0..seq.len()).collect();
+    order.sort_by_key(|k| seq.get(*k).copied().unwrap_or(usize::MAX));
+    let lineage = match (cut.lineage.as_ref(), block) {
+        (Some(l), Some(block)) => l.reordered(before, &block, &order),
+        _ => None,
+    };
+    Traced { lineage, body: cut.body }
 }
 
 /// [`apply_op`] with tools whose lineage is known: the bodies it makes or changes keep theirs.
 fn apply_traced(state: &mut ModelState, f: &Feature, tools: Vec<Traced>, op: Operation, targets: &[String]) -> Result<()> {
+    apply_traced_with(state, f, tools, op, targets, false)
+}
+
+/// [`apply_traced`]; `copies`: the tools are a pattern's or mirror's copies, cut in groups clear
+/// of each other ([`copies_in_groups`]).
+fn apply_traced_with(state: &mut ModelState, f: &Feature, tools: Vec<Traced>, op: Operation, targets: &[String], copies: bool) -> Result<()> {
     let tools = if op == Operation::Intersect { intersection_tool_union(tools)? } else { tools };
     // Participants: the feature's own targets, else its explicit participants, else the bodies
     // of its component (and what it made itself): other components are left alone.
@@ -2010,19 +2127,26 @@ fn apply_traced(state: &mut ModelState, f: &Feature, tools: Vec<Traced>, op: Ope
         }
         Operation::Cut | Operation::Intersect => {
             let bop = if op == Operation::Cut { BoolOp::Cut } else { BoolOp::Intersect };
-            let tools = if op == Operation::Cut { clear_tools_as_one(tools) } else { tools };
+            let lens: Vec<usize> = tools.iter().map(|t| t.lineage.as_ref().map_or(0, |l| l.operands.len())).collect();
+            let tools = match op {
+                Operation::Cut if copies => copies_in_groups(tools),
+                Operation::Cut => clear_tools_as_one(tools),
+                _ => CutTool::each(tools),
+            };
             // Each target's pieces before the cut: a body joined from separate pieces stays one.
             let affected: std::collections::BTreeMap<String, usize> =
                 target_idx.iter().filter_map(|i| state.bodies.get(*i)).map(|b| (b.name.clone(), b.body.lumps().map_or(1, |l| l.len()))).collect();
             let mut remove = Vec::new();
             for &ti in &target_idx {
                 let Some(mut acc) = state.bodies.get(ti).map(|b| Some(b.traced())) else { continue };
+                let before = acc.as_ref().and_then(|a| a.lineage.as_ref()).map_or(0, |l| l.operands.len());
                 for t in &tools {
                     acc = match acc {
-                        Some(a) => kernel::boolean(&a.body, &t.body, bop)?.map(|r| Traced::step(r, &[&a, t])),
+                        Some(a) => t.apply(a, bop)?,
                         None => None,
                     };
                 }
+                let acc = acc.map(|a| in_tool_order(a, before, &tools, &lens));
                 match acc {
                     Some(b) => {
                         if let Some(mb) = state.bodies.get_mut(ti) {
@@ -4686,12 +4810,12 @@ fn replay(
         }
         // New bodies from a pattern join their source when they touch it (as one feature would).
         if f.body_names.is_empty() {
-            apply_traced(st, f, copies, op, &targets)?;
+            apply_traced_with(st, f, copies, op, &targets, true)?;
         } else {
             let start = st.bodies.iter().filter(|b| b.feature == f.id).count();
             let mut named = f.clone();
             named.body_names = f.body_names.iter().skip(start).cloned().collect();
-            apply_traced(st, &named, copies, op, &targets)?;
+            apply_traced_with(st, &named, copies, op, &targets, true)?;
         }
     }
     Ok(())

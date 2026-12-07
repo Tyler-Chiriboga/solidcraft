@@ -82,6 +82,52 @@ impl Lineage {
         (history.operands == operands.len()).then_some(Lineage { history, operands })
     }
 
+    /// This lineage with its operands from `start` on, which come in blocks of `lens` operands,
+    /// put in another order: block `order[k]` goes `k`-th. A body cut by groups of tools has
+    /// the history it would have had from those tools one at a time in the order `order` gives,
+    /// so a face made of pieces of several tools' faces is named after the same one. `None`
+    /// when the blocks don't make up those operands or `order` isn't an order of them.
+    pub(crate) fn reordered(&self, start: usize, lens: &[usize], order: &[usize]) -> Option<Lineage> {
+        let total: usize = lens.iter().sum();
+        if start.checked_add(total)? != self.operands.len() || order.len() != lens.len() {
+            return None;
+        }
+        let mut seen = vec![false; lens.len()];
+        for &b in order {
+            let slot = seen.get_mut(b)?;
+            if *slot {
+                return None;
+            }
+            *slot = true;
+        }
+        let mut old_at = Vec::with_capacity(lens.len());
+        let mut at = start;
+        for len in lens {
+            old_at.push(at);
+            at += len;
+        }
+        let mut new_at = vec![0; lens.len()];
+        let mut at = start;
+        for &b in order {
+            *new_at.get_mut(b)? = at;
+            at += lens.get(b)?;
+        }
+        let mut to = (0..self.operands.len()).collect::<Vec<usize>>();
+        for (b, len) in lens.iter().enumerate() {
+            let (from, into) = (*old_at.get(b)?, *new_at.get(b)?);
+            for i in 0..*len {
+                *to.get_mut(from + i)? = into + i;
+            }
+        }
+        let mut operands = self.operands.clone();
+        for (i, op) in self.operands.iter().enumerate() {
+            *operands.get_mut(*to.get(i)?)? = op.clone();
+        }
+        let mut history = self.history.clone();
+        history.renumber_operands(|i| to.get(i).copied().unwrap_or(i));
+        Some(Lineage { history, operands })
+    }
+
     /// This lineage for a moved copy of what feature `feature` built (instance `instance` of a
     /// pattern or mirror of it): the faces it built are named as that feature's, copied.
     pub(crate) fn copied(&self, feature: u64, instance: usize) -> Lineage {

@@ -167,6 +167,21 @@ impl EdgeOrigin {
 }
 
 impl History {
+    /// The same history over the same operands in another order: operand `i` becomes `f(i)`
+    /// (`f` a permutation of `0..operands`).
+    pub fn renumber_operands(&mut self, f: impl Fn(usize) -> usize) {
+        for face in &mut self.faces {
+            for origin in &mut face.origins {
+                *origin = origin.map_operand(&f);
+            }
+        }
+        for edge in &mut self.edges {
+            for origin in &mut edge.origins {
+                *origin = origin.map_operand(&f);
+            }
+        }
+    }
+
     /// The history of an operation that keeps every face and edge of its one operand in place
     /// (a rigid move, a rebuild that keeps the topology's order).
     pub fn identity(body: &Body) -> History {

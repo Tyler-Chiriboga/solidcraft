@@ -803,7 +803,61 @@ pub(crate) const NO_ROOM: &str = "coincident faces were left in place: pushing t
 /// coincident faces or the faces can't be pushed; the error [`NO_ROOM`] when a face would
 /// move through something that changes the result.
 pub(crate) fn boolean_apart(a: &Body, b: &Body, op: BoolOp) -> Option<Result<Option<Body>>> {
-    apart_with(a, b, op, false)
+    let r = apart_with(a, b, op, false);
+    // A tool pushed out of the face it ends in, whose sides then run through that face's
+    // outline (the tool has the outline of a pocket's floor), can leave the boolean nothing to
+    // take: the floor is sunk instead.
+    if op == BoolOp::Cut
+        && matches!(&r, Some(Ok(None)) | Some(Err(_)))
+        && let Some(sunk) = sunk_floor(a, b)
+    {
+        return Some(Ok(Some(sunk)));
+    }
+    r
+}
+
+/// A cut by a straight prism `b` whose top lies in a face of `a` with the face's very outline,
+/// the space over that face clear (as [`apart_with`] asks) and `a`'s material under it as deep
+/// as the prism goes: `a` with the face moved down by the prism's height, a strip standing
+/// on each of its edges ([`grow_faces_exact`]). Exact, with no boolean, and what the cut is:
+/// the prism the face sweeps is the tool. `None` where any of that is not so.
+fn sunk_floor(a: &Body, b: &Body) -> Option<Body> {
+    let coincident = coincident_planes(a, b);
+    let [(n, d, true)] = coincident.as_slice() else { return None };
+    let (n, d) = (*n, *d);
+    let size = a.size().max(b.size());
+    let tol = (size * 1e-7).max(1e-9);
+    let (skin, chord) = (tol * 10.0, size * 2e-4);
+    let (fa, fb) = (faces_in(a, n, d, skin), faces_in(b, n, d, skin));
+    let ([g], [f]) = (fa.as_slice(), fb.as_slice()) else { return None };
+    // The tool: a prism along n from its top in the plane down to some depth.
+    let u = n.any_perp();
+    let plane = solidcraft_geom::Plane::new(n * d, u, n.cross(u))?;
+    let (lo, hi) = crate::prism::prism_heights(b, n, &plane, skin)?;
+    let depth = hi - lo;
+    if hi.abs() > skin || !(depth > skin) {
+        return None;
+    }
+    if !crate::clearance::same_outline(a, *g, b, *f, n, d) {
+        return None;
+    }
+    let target = Clearance::new(a, chord)?;
+    let faces = in_plane(b, n, d, skin);
+    let leaning = crate::clearance::leaning_away(a, b, n, d);
+    // Nothing of `a` over the face, as deep as a pushed face would look ...
+    let clear = target.swept(&faces, n, skin, size * 0.0229 * 1.25) == Occupancy::Empty
+        || target.swept_except(&faces, n, skin, size * 0.0229 * 1.25, &leaning) == Occupancy::Empty;
+    // ... and all material under it, down to the prism's bottom: what the cut takes.
+    let under = crate::clearance::above(a, &leaning, n, d);
+    if !clear || target.swept_except(&faces, -n, skin, depth, &under) != Occupancy::Full {
+        return None;
+    }
+    let r = grow_faces_exact(a, n, d, -depth).ok()?;
+    // It takes the tool's volume (as measured: to a part in 1e7 of the body's).
+    let volume = |x: &Body| crate::measure(x).ok().map(|m| m.volume);
+    let (va, vb, vr) = (volume(a)?, volume(b)?, volume(&r)?);
+    let sound = r.validity().is_empty() && ((va - vr) - vb).abs() <= va.abs() * 1e-7 + vb.abs() * 1e-6 + skin;
+    sound.then(|| r.with_checked_history(None, &record::counts(&[a, b])))
 }
 
 /// [`boolean_apart`] for a join whose coincident faces cannot be pushed, because the neighbours of one of them curve
@@ -849,8 +903,15 @@ fn apart_with(a: &Body, b: &Body, op: BoolOp, grow: bool) -> Option<Result<Optio
                 target()?.clear_of_slab(*n, *d, skin, depth) && tool.clear_of_slab(*n, *d, skin, depth)
             } else {
                 // The tool takes whatever of `a` its face moves through (a rib standing on the
-                // face a cut ends in).
-                target()?.swept(&in_plane(&b2, *n, *d, skin), *n, skin, d2 * 1.25) == Occupancy::Empty
+                // face a cut ends in). Walls standing on the outline of the face the tool ends
+                // in, and rising away from the tool's face, are shown clear exactly: their
+                // triangles and the face's overlap by the chord error where they meet (a tool
+                // with the outline of a tapered pocket's floor, cut from that floor).
+                let faces = in_plane(&b2, *n, *d, skin);
+                target()?.swept(&faces, *n, skin, d2 * 1.25) == Occupancy::Empty || {
+                    let clear = crate::clearance::leaning_away(a, &b2, *n, *d);
+                    !clear.is_empty() && target()?.swept_except(&faces, *n, skin, d2 * 1.25, &clear) == Occupancy::Empty
+                }
             };
             if !free {
                 return Err(no_room());
@@ -1007,9 +1068,15 @@ pub(crate) fn faces_touch(a: &Body, b: &Body) -> bool {
 /// step beside the underside of an overhang) are not this. `mesh` is `r`'s mesh; what counts is
 /// an area of the faces with nothing behind it, so that the few triangles along an edge where the
 /// mesh of a curved neighbour cuts the corner don't.
-pub(crate) fn has_skin(r: &Body, mesh: &solidcraft_geom::Mesh) -> bool {
+///
+/// `moved`: how far the tool was moved before the boolean that made `r` (the last-resort nudge;
+/// 0 otherwise). Its end face then lies that far off the face it ended on, and the skin left over
+/// the hole is a film that thick instead of none: the two faces are still back to back with
+/// nothing behind them, only their planes may be that much further apart.
+pub(crate) fn has_skin(r: &Body, mesh: &solidcraft_geom::Mesh, moved: f64) -> bool {
     let size = r.size();
-    let tol = (size * 1e-7).max(1e-9) * 10.0;
+    let moved = if moved.is_finite() { moved.max(0.0) } else { 0.0 };
+    let tol = (size * 1e-7).max(1e-9) * 10.0 + moved;
     let p = planes(r);
     if p.len() > MAX_SKIN_FACES {
         return false;
@@ -1023,7 +1090,8 @@ pub(crate) fn has_skin(r: &Body, mesh: &solidcraft_geom::Mesh) -> bool {
         return false;
     }
     let inside = mesh.inside_index();
-    let depth = (size * 1e-4).max(1e-6);
+    // Past the film a moved tool leaves: the point asked about lies behind both faces.
+    let depth = (size * 1e-4).max(1e-6) + 2.0 * moved;
     let mut open = 0.0;
     for (t, face) in mesh.triangles.iter().zip(&mesh.tri_face).take(100_000) {
         let (Some(n), Some([a, b, c])) = (paired.get(&(*face as usize)), mesh.tri(t)) else { continue };
@@ -1565,6 +1633,34 @@ fn recut(r: &Body, joined: &Body, narrowed: &Body, cut: &Body, bore: &[usize], t
     crate::boolean_record::composed(h.renumbered(&map, 2))
 }
 
+/// The history of `r`, made by [`bore_union`] cutting `cut` right through the common bore from
+/// `joined`, the join of the narrowed target and tool `narrowed` (over `[target, tool]`), whose
+/// faces on the cylinder are `bores`: the cut's wall restores both.
+fn recut_through(r: &Body, joined: &Body, narrowed: [&Body; 2], cut: &Body, bores: [&[usize]; 2], tool_operand: usize) -> Option<History> {
+    if bores.iter().any(|b| b.len() != 1) {
+        return None;
+    }
+    let joined = crate::boolean_record::composed(joined.history()?.clone().substituted(0, narrowed[0].history()?))?;
+    let joined = crate::boolean_record::composed(joined.substituted(1, narrowed[1].history()?))?;
+    let wall = || {
+        let faces = bores.iter().enumerate().flat_map(|(operand, faces)| faces.iter().map(move |&face| FaceOrigin::Face { operand, face }));
+        record::region(faces.collect(), false)
+    };
+    let faces = cut
+        .history()?
+        .faces
+        .iter()
+        .map(|f| match f.origins.first() {
+            Some(FaceOrigin::Profile { .. }) => wall(),
+            _ => record::generated(Vec::new()),
+        })
+        .collect();
+    let cut = record::from_faces(&cut.solid, 2, faces);
+    let h = crate::boolean_record::of_pair(r, &Some(joined), &Some(cut))?;
+    let map = if tool_operand == 1 { [Some(0), Some(1)] } else { [Some(1), Some(0)] };
+    crate::boolean_record::composed(h.renumbered(&map, 2))
+}
+
 /// Do the bodies have cylindrical faces on a common cylinder?
 pub(crate) fn has_coincident_cylinders(a: &Body, b: &Body) -> bool {
     let tol = (a.size().max(b.size()) * 1e-7).max(1e-9) * 10.0;
@@ -1593,12 +1689,13 @@ pub(crate) fn bore_union(a: &Body, b: &Body, accept: &dyn Fn(&Body) -> bool) -> 
     let (ia, ib) = (ma.inside_index(), mb.inside_index());
     let empty = |p: Vec3| !ia.contains(p) && !ib.contains(p);
     let (ca, cb) = (cylinders(a), cylinders(b));
-    // (body to narrow, its operand number, its mesh and inside test, the other body and its
-    // inside test, their faces on the cylinder).
-    let ways = [(b, 1, &mb, &ib, a, &ia, &cb, &ca), (a, 0, &ma, &ia, b, &ib, &ca, &cb)];
-    for (tool, tool_operand, mesh, inside, target, target_inside, ct, co) in ways {
-        for c in ct {
-            if !co.iter().any(|o| same_cylinder(c, o, tol)) {
+    // (body to narrow, its operand number, its mesh and inside test, the other body, its mesh
+    // and inside test, their faces on the cylinder).
+    let ways = [(b, 1, &mb, &ib, a, &ma, &ia, &cb, &ca), (a, 0, &ma, &ia, b, &mb, &ib, &ca, &cb)];
+    for (tool, tool_operand, mesh, inside, target, omesh, target_inside, ct, co) in ways {
+        for (k, c) in ct.iter().enumerate() {
+            // Once per cylinder (a bore is often two half faces).
+            if !co.iter().any(|o| same_cylinder(c, o, tol)) || ct.iter().take(k).any(|x| same_cylinder(c, x, tol)) {
                 continue;
             }
             let bore: Vec<usize> = ct.iter().filter(|x| same_cylinder(c, x, tol)).map(|x| x.index).collect();
@@ -1663,23 +1760,84 @@ pub(crate) fn bore_union(a: &Body, b: &Body, accept: &dyn Fn(&Body) -> bool) -> 
                         empty(at(s, c.radius * 0.9, ang)) && empty(at(s, c.radius * 1.1, ang)) && empty(at(s, c.radius * 1.5, ang))
                     })
             };
+            let other_bore: Vec<usize> = co.iter().filter(|x| same_cylinder(c, x, tol)).map(|x| x.index).collect();
+            let d = (c.radius * 0.2).min(size * 0.01);
+            let narrowed = |body: &Body, faces: &[usize], by: f64| -> Result<Body> {
+                let n = crate::offset::offset_body(body, |i, _| if faces.contains(&i) { by } else { 0.0 })?;
+                if !n.validity().is_empty() {
+                    return Err(KernelError::Failed("narrowing a bore: an unsound result".into()));
+                }
+                Ok(n)
+            };
+            let report = |diagnostics| {
+                crate::boolean_diagnostics::merge(diagnostics);
+                let mut event = crate::BooleanFallback::new(crate::BooleanStrategy::CommonBore);
+                event.face_shift_mm = d;
+                crate::boolean_diagnostics::record(event);
+            };
+            // Ended where the other body's bore goes on, the cut's cap lies in the plane of the
+            // narrowed tool's end face, and the boolean takes that only nudged, which leaves the
+            // face over the bore as a film a fraction of a micron thick (a drain pad's ring
+            // joined under a floor's hole half closed it); the join of the narrowed tool can be
+            // nudged too, leaving the same film past the tool's end. Where the two bores make
+            // one bore open at both ends, both are narrowed (by different steps, so that their
+            // walls don't coincide either) and the cut runs right through, its caps in the open.
+            let (mut o0, mut o1) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (t, fi) in omesh.triangles.iter().zip(&omesh.tri_face) {
+                if !other_bore.contains(&(*fi as usize)) {
+                    continue;
+                }
+                let Some(ps) = omesh.tri(t) else { continue };
+                for p in ps {
+                    let s = (p - c.origin).dot(c.axis);
+                    o0 = o0.min(s);
+                    o1 = o1.max(s);
+                }
+            }
+            let (u0, u1) = (t0.min(o0), t1.max(o1));
+            let through = o0 <= t1 + tol
+                && t0 <= o1 + tol
+                && (u0 < t0 - tol || u1 > t1 + tol)
+                && (0..=20).all(|i| {
+                    let s = u0 + (u1 - u0) * f64::from(i) / 20.0;
+                    empty(at(s, 0.0, 0.0))
+                        && (0..8).all(|k| {
+                            let ang = f64::from(k) * std::f64::consts::FRAC_PI_4 + 0.3;
+                            empty(at(s, c.radius * 0.5, ang)) && empty(at(s, c.radius * 0.9, ang))
+                        })
+                })
+                && [u0 - ext * 0.5, u0 - ext, u1 + ext * 0.5, u1 + ext].into_iter().all(past)
+                && crate::bore_guard::boundaries_clear(tool, &bore, c.origin, c.axis, c.radius, u0 - ext, u1 + ext, tol).is_some()
+                && crate::bore_guard::boundaries_clear(target, &other_bore, c.origin, c.axis, c.radius, u0 - ext, u1 + ext, tol).is_some();
+            if through {
+                let run = || -> Result<Option<Body>> {
+                    let (nt, nb) = (narrowed(target, &other_bore, d * 0.5)?, narrowed(tool, &bore, d)?);
+                    let Some(joined) = crate::ops::boolean(&nt, &nb, BoolOp::Union)? else { return Ok(None) };
+                    let cut = crate::build::cylinder(at(u0 - ext, 0.0, 0.0), *c.axis, c.radius, u1 - u0 + 2.0 * ext)?;
+                    let Some(r) = crate::ops::boolean(&joined, &cut, BoolOp::Cut)? else { return Ok(None) };
+                    let h = recut_through(&r, &joined, [&nt, &nb], &cut, [&other_bore, &bore], tool_operand);
+                    Ok(Some(r.with_checked_history(h, &record::counts(&[a, b]))))
+                };
+                let (result, diagnostics) = crate::capture_boolean_diagnostics(run);
+                if let Ok(Some(r)) = result
+                    && accept(&r)
+                {
+                    report(diagnostics);
+                    return Some(r);
+                }
+            }
             let lo = if past(t0 - ext * 0.5) && past(t0 - ext) { t0 - ext } else { t0 };
             let hi = if past(t1 + ext * 0.5) && past(t1 + ext) { t1 + ext } else { t1 };
             // The samples above are plausibility checks, not proof that an
             // arbitrarily thin web is absent. Every additional current boundary
             // must be wholly clear of the recut; unsupported trims refuse.
-            let other_bore: Vec<usize> = co.iter().filter(|x| same_cylinder(c, x, tol)).map(|x| x.index).collect();
             if crate::bore_guard::boundaries_clear(tool, &bore, c.origin, c.axis, c.radius, lo, hi, tol).is_none()
                 || crate::bore_guard::boundaries_clear(target, &other_bore, c.origin, c.axis, c.radius, lo, hi, tol).is_none()
             {
                 continue;
             }
-            let d = (c.radius * 0.2).min(size * 0.01);
             let run = || -> Result<Option<Body>> {
-                let narrowed = crate::offset::offset_body(tool, |i, _| if bore.contains(&i) { d } else { 0.0 })?;
-                if !narrowed.validity().is_empty() {
-                    return Err(KernelError::Failed("narrowing a bore: an unsound result".into()));
-                }
+                let narrowed = narrowed(tool, &bore, d)?;
                 let Some(joined) = crate::ops::boolean(target, &narrowed, BoolOp::Union)? else { return Ok(None) };
                 let cut = crate::build::cylinder(at(lo, 0.0, 0.0), *c.axis, c.radius, hi - lo)?;
                 let Some(r) = crate::ops::boolean(&joined, &cut, BoolOp::Cut)? else { return Ok(None) };
@@ -1689,10 +1847,7 @@ pub(crate) fn bore_union(a: &Body, b: &Body, accept: &dyn Fn(&Body) -> bool) -> 
             let (result, diagnostics) = crate::capture_boolean_diagnostics(run);
             match result {
                 Ok(Some(r)) if accept(&r) => {
-                    crate::boolean_diagnostics::merge(diagnostics);
-                    let mut event = crate::BooleanFallback::new(crate::BooleanStrategy::CommonBore);
-                    event.face_shift_mm = d;
-                    crate::boolean_diagnostics::record(event);
+                    report(diagnostics);
                     return Some(r);
                 }
                 _ => continue,

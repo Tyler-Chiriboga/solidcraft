@@ -502,6 +502,29 @@ fn bodies_apart_joined_keep_their_faces() {
     assert!(faces_of(h).iter().all(|(change, origins)| *change == Change::Kept && origins.len() == 1), "{}", show(h));
 }
 
+/// Boxes edge to edge in a grid, as a pattern's copies of a pocket lie, the seed's left out
+/// (`apart_groups`): four groups, each member clear of the others, so each joins as one tool;
+/// a row of them, two.
+#[test]
+fn touching_copies_fall_into_groups_apart() {
+    let cells: Vec<(usize, usize)> = (0..4).flat_map(|j| (0..5).map(move |i| (i, j))).filter(|c| *c != (0, 0)).collect();
+    let pieces: Vec<Body> =
+        cells.iter().map(|(i, j)| boxed(*i as f64 * 2.0, *j as f64 * 2.0, 0.0, *i as f64 * 2.0 + 2.0, *j as f64 * 2.0 + 2.0, 1.0)).collect();
+    let groups = crate::apart_groups(&pieces).unwrap().unwrap();
+    assert_eq!(groups.len(), 4, "{groups:?}");
+    let mut all: Vec<usize> = groups.iter().flatten().copied().collect();
+    all.sort_unstable();
+    assert_eq!(all, (0..pieces.len()).collect::<Vec<_>>());
+    for g in &groups {
+        let members: Vec<Body> = g.iter().map(|k| pieces[*k].clone()).collect();
+        if members.len() > 1 {
+            assert!(crate::union_apart(&members).unwrap().is_some(), "{g:?}");
+        }
+    }
+    let row = &pieces[..4];
+    assert_eq!(crate::apart_groups(row).unwrap().unwrap().len(), 2);
+}
+
 /// A plate with a round end and a boss of that radius standing on it (#1209): the boss's wall
 /// and the plate's round end are two pieces of one cylinder, one over the other, meeting along a
 /// circle at the plate's top. That circle crosses the walls at its level only, so a second boss
